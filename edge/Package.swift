@@ -9,8 +9,14 @@ let package = Package(
         .executable(name: "edge-agent", targets: ["edge-agent"]),
     ],
     targets: [
-        // Pure logic + Apple-framework adapters (camera, Vision).
-        .target(name: "EdgeCore"),
+        // Raw USB control transfers via IOKit (C, since IOKit's USB plug-in
+        // interfaces are C macros that don't import into Swift).
+        .target(
+            name: "CUVC",
+            linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]
+        ),
+        // Pure logic + Apple-framework adapters (camera, Vision, UVC gimbal).
+        .target(name: "EdgeCore", dependencies: ["CUVC"]),
         .executableTarget(name: "edge-agent", dependencies: ["EdgeCore"]),
         .testTarget(name: "EdgeCoreTests", dependencies: ["EdgeCore"]),
     ]

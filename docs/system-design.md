@@ -1,0 +1,181 @@
+# System design
+
+## Problem
+
+Live streams and reality shows generate far more footage than anyone can watch
+(30:1 to 150:1 shooting ratios are normal for unscripted TV). Most of it is
+useless; the useful parts only make sense in the context of an ongoing story.
+While filming, the system should:
+
+1. Know **who** is on screen, with one permanent ID per person, recognized
+   automatically in every future session and show.
+2. Understand **context**: what is going on, which moments matter, and which
+   storyline each moment belongs to, across clips, sessions and days.
+3. Point the camera at what matters (e.g. whoever just reacted).
+4. Keep only the footage worth keeping, at the right quality, for the right time.
+
+## Hardware facts that shape the design
+
+- DJI publishes no SDK for the Osmo Pocket 3, and its official Bluetooth
+  protocol covers Osmo Action / Osmo 360 only.
+- In **webcam (UVC) mode over USB**, the Pocket 3 exposes standard UVC
+  camera-terminal controls (per the open-source `pocket-viewer` project):
+  - Pan/tilt absolute (selector `0x0D`): pan -35°..215°, tilt ±90°, sent in arc-seconds
+  - Zoom absolute (`0x0B`): 100..400
+  - Roll absolute (`0x0F`): ±30° (macOS only)
+  - Entity 1 (camera terminal), VideoControl interface 0, USB ID `2ca3:0023`
+- Built-in ActiveTrack cannot be toggled or targeted from code. Whether it can
+  "hold" a subject after we aim the gimbal over UVC is **unverified**; the
+  `pocket-probe activetrack` command exists to test it.
+- 4K30 is the practical webcam ceiling; 4K60 modes are listed but reportedly
+  deliver no frames on macOS.
+
+Consequence: the laptop is the recorder and the brain; the camera is a sensor
+plus a steerable head.
+
+## Architecture
+
+```
+Pocket 3 (USB webcam)
+   │ video + audio                     ▲ UVC pan/tilt/zoom
+   ▼                                   │
+┌──────────── Laptop edge agent (Swift) ────────────┐
+│ Recorder        Perception          Gimbal loop   │
+│ 4K chunks,      faces → IDs,        reflex <200ms │
+│ proxy, buffer   speech, sounds      + directives  │
+└───────────────┬───────────────────────▲───────────┘
+   observations │                       │ camera directives (WebSocket)
+                ▼                       │
+┌──────────────── Backend (Python) ─────┴───────────┐
+│ Context engine     Moments + storylines           │
+│ Retention manager  Media store (MinIO/S3)         │
+│ Person registry    Postgres + pgvector            │
+└───────────────┬───────────────────────────────────┘
+                ▼
+   MCP server · Review app · Editor export (EDL/FCPXML/CSV)
+```
+
+v1 runs everything on one MacBook Pro (M1 Pro, 32 GB). The backend is a
+separate service so it can move to a server later.
+
+### Edge agent
+
+- **Capture:** AVFoundation from the Pocket 3 (or any camera while developing).
+- **Recorder:** hardware HEVC, 10-second segments, 1080p proxy in parallel,
+  rolling buffer of the last ~5 minutes at full quality.
+- **Perception:** Vision face detection + tracking, face embeddings, streaming
+  speech-to-text, voice activity / speaker, sound events (scream, laughter,
+  crying), loudness. Emits timestamped observations.
+- **Gimbal loop:** one `GimbalDriver` interface, implemented by `UVCGimbal`
+  (real Pocket 3) and `SimulatedGimbal` (development), and possibly later an
+  ActiveTrack-assisted mode. Two speeds:
+  - *Reflex* (local, <200 ms): swing to a sudden reaction.
+  - *Directed* (from backend, seconds): follow person X, wide, frame group.
+
+### Context engine
+
+Memory is layered:
+
+| Layer | Scope | Contents |
+|---|---|---|
+| Working | last 2–5 min | transcript, who is present, running summary |
+| Session | one live session | session log of moments |
+| Season (story state) | everything | people, relationships, storylines + status, key facts, open loops |
+| Archive | everything | all moments, searchable by person / text / meaning |
+
+Every ~20 s window, the engine sends the model: the window's facts, working
+memory, the story-state slice for the people present, and a few retrieved
+related past moments. It gets back: summary, labels, score, storyline links
+(continue / new), story-state updates, and optional camera hints.
+
+Importance can change later (a quiet day-1 chat becomes the setup for a day-5
+blow-up), so moments are **re-scored** when an open loop resolves, and in an
+end-of-session pass that also merges duplicate storylines and flags unknown
+people.
+
+### Timing
+
+| What | Latency |
+|---|---|
+| Faces, speaker, sound events | < 1 s |
+| Gimbal reflex | < 200 ms |
+| Transcript | 1–2 s |
+| Labels / score | ~30–40 s |
+| Moment closed + filed | when the conversation ends |
+| Full-quality keep decision | within the rolling buffer (~5 min) |
+| Re-scoring | end of session / nightly |
+
+### Identity (one permanent person database)
+
+- `Person` is permanent: stable ID, name, notes. Moments reference the person
+  ID, never an embedding. Merges leave a `PersonAlias` redirect, so old IDs
+  keep resolving.
+- `RecognitionProfile` holds consent, expiry and status. Biometric data can be
+  revoked or expire without losing the person or their labels; re-enrolling
+  reattaches to the same person.
+- `ReferenceSample` keeps the original face crops / voice clips, so embeddings
+  can be regenerated when the model is upgraded.
+- `Embedding` stores face/voice vectors tagged with `model_version`.
+- Matching uses the whole gallery (nearest neighbours) and returns `known`,
+  `uncertain` (needs a one-click confirmation) or `unknown`. Only
+  high-confidence or human-confirmed samples are added automatically.
+- People are global, not per show. Shows and sessions are labels on recordings.
+
+Legal note: face and voice templates are biometric identifiers (BIPA, GDPR
+Art. 9). Collect written consent and honour retention/destruction rules. Not
+legal advice.
+
+### Retention
+
+| Tier | Contents | Lifetime |
+|---|---|---|
+| Rolling buffer | last ~5 min, full quality | overwritten |
+| Kept | high-score moments ± pre/post roll, 4K | until deleted |
+| Medium hold | medium-score moments, 4K | ~7 days (protects setups) |
+| Proxy | everything, 1080p | 30 days (configurable) |
+| Metadata | transcripts, IDs, labels | forever |
+
+Nothing is hard-deleted in real time.
+
+### Data model
+
+`Person`, `PersonAlias`, `RecognitionProfile`, `ReferenceSample`, `Embedding`,
+`Show`, `Recording`, `MediaChunk`, `Observation`, `Moment`, `MomentPerson`,
+`Storyline`, `MomentStoryline`, `StoryState`.
+
+### MCP server
+
+A thin layer over the backend API (our own endpoints, no screen control):
+
+- Read: `search_moments`, `get_storyline`, `list_storylines`, `get_person`
+- Fix: `rename_person`, `merge_people`, `split_person`, `confirm_identity`,
+  `move_moment_to_storyline`, `merge_storylines`
+- Retention: `keep_moment`, `set_retention`
+- Identity: `enroll_person`, `revoke_biometrics`
+- Camera: `follow_person`, `frame_wide`, `frame_group`, `mark_moment`
+  (backend → WebSocket → edge agent → USB)
+
+## Build order (one PR each)
+
+1. Repo setup + design
+2. Backend foundation: data model, person registry, identify
+3. Edge foundation: capture, face detection, gimbal interface, simulated gimbal
+4. `pocket-probe` UVC tool
+5. Hardware verification fixes (real Pocket 3)
+6. Recorder: segments, proxy, rolling buffer
+7. Edge → backend observations + face embeddings → person IDs
+8. Speech: transcript, speaker, sound events
+9. Context engine: windows, story state
+10. Moments, storylines, re-scoring pass
+11. Retention manager + media store
+12. Search API + MCP server
+13. Review app
+14. Gimbal follow + directives
+15. Editor export
+
+## Open questions
+
+- Acceptable delay for labels (is ~30–40 s fine, or are live graphics needed)?
+- Medium-score 4K hold period.
+- Cloud model use for the context layer (assumed yes).
+- Number of cameras long-term.

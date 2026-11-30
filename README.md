@@ -45,13 +45,28 @@ swift run edge-agent --seconds 10    # JSON lines: faces + (simulated) gimbal mo
 The first camera run asks for camera access; grant it to your terminal app
 (System Settings > Privacy & Security > Camera).
 
+### Pocket 3 gimbal over USB
+
+With the Pocket 3 in webcam mode on USB-C:
+
+```bash
+swift run pocket-probe list          # find it (2ca3:0023)
+swift run pocket-probe info          # controls + ranges
+swift run pocket-probe test          # move each axis, read back, time it
+swift run pocket-probe activetrack   # how DJI ActiveTrack reacts to our moves
+```
+
+See [docs/pocket3-hardware-test.md](docs/pocket3-hardware-test.md) for the
+full hardware checklist.
+
 ## Status
 
 - [x] Design
 - [x] Backend foundation: global person registry with face/voice matching
 - [x] Edge foundation: camera capture + face detection, gimbal driver interface,
       simulated gimbal, follow controller
-- [ ] `pocket-probe`: UVC pan/tilt/zoom/roll probe
+- [x] `pocket-probe` + `UVCGimbal`: pan/tilt/zoom/roll over USB (unit-tested;
+      awaiting hardware check)
 - [ ] Verify gimbal control + ActiveTrack behaviour on a real Pocket 3
 - [ ] Recorder (segmented 4K + proxy, rolling buffer)
 - [ ] Speech-to-text, speaker ID, sound events

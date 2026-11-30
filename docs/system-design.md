@@ -108,7 +108,8 @@ people.
 ### Identity (one permanent person database)
 
 - `Person` is permanent: stable ID, name, notes. Moments reference the person
-  ID, never an embedding. Merges leave a `PersonAlias` redirect, so old IDs
+  ID, never an embedding. A merged person keeps its row with
+  `merged_into_id` pointing at the survivor (flattened to one hop), so old IDs
   keep resolving.
 - `RecognitionProfile` holds consent, expiry and status. Biometric data can be
   revoked or expire without losing the person or their labels; re-enrolling
@@ -116,8 +117,10 @@ people.
 - `ReferenceSample` keeps the original face crops / voice clips, so embeddings
   can be regenerated when the model is upgraded.
 - `Embedding` stores face/voice vectors tagged with `model_version`.
-- Matching uses the whole gallery (nearest neighbours) and returns `known`,
-  `uncertain` (needs a one-click confirmation) or `unknown`. Only
+- Matching uses the whole gallery (nearest neighbours, cosine distance) and
+  returns `known` (close and clearly ahead of the runner-up), `uncertain`
+  (needs a one-click confirmation) or `unknown`. Thresholds are placeholders
+  until calibrated against the chosen face/voice models. Only
   high-confidence or human-confirmed samples are added automatically.
 - People are global, not per show. Shows and sessions are labels on recordings.
 
@@ -139,7 +142,7 @@ Nothing is hard-deleted in real time.
 
 ### Data model
 
-`Person`, `PersonAlias`, `RecognitionProfile`, `ReferenceSample`, `Embedding`,
+`Person`, `RecognitionProfile`, `ReferenceSample`, `Embedding`,
 `Show`, `Recording`, `MediaChunk`, `Observation`, `Moment`, `MomentPerson`,
 `Storyline`, `MomentStoryline`, `StoryState`.
 

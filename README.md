@@ -38,15 +38,18 @@ pytest                               # needs the db container running
 cd edge
 swift build
 swift test
-swift run pocket-probe list          # find the Pocket 3 over USB
 swift run edge-agent --list-cameras
+swift run edge-agent --seconds 10    # JSON lines: faces + (simulated) gimbal moves
 ```
+
+The first camera run asks for camera access; grant it to your terminal app
+(System Settings > Privacy & Security > Camera).
 
 ## Status
 
 - [x] Design
 - [x] Backend foundation: global person registry with face/voice matching
-- [ ] Edge foundation: camera capture + face detection, gimbal driver interface,
+- [x] Edge foundation: camera capture + face detection, gimbal driver interface,
       simulated gimbal, follow controller
 - [ ] `pocket-probe`: UVC pan/tilt/zoom/roll probe
 - [ ] Verify gimbal control + ActiveTrack behaviour on a real Pocket 3

@@ -1,0 +1,21 @@
+# Local development infrastructure. Credentials here are for local use only.
+# Redis (event pipe) and object storage are added with the features that use them.
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: realitycam
+      POSTGRES_PASSWORD: realitycam
+      POSTGRES_DB: realitycam
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U realitycam -d realitycam"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:

@@ -17,7 +17,7 @@ See [docs/system-design.md](docs/system-design.md) for the full design.
 |---|---|
 | `edge/` | Swift package: edge agent, gimbal drivers, `pocket-probe` USB tool |
 | `backend/` | Python FastAPI service: people registry, recordings, observations, moments, storylines |
-| `docker-compose.yml` | Postgres + pgvector, Redis, MinIO for local development |
+| `docker-compose.yml` | Postgres + pgvector for local development |
 | `docs/` | Design docs |
 
 ## Quick start
@@ -30,8 +30,9 @@ docker compose up -d
 cd backend
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
+alembic upgrade head                 # create/upgrade the schema
 uvicorn app.main:app --reload        # http://localhost:8000/docs
-pytest
+pytest                               # needs the db container running
 
 # edge agent (macOS, Apple Silicon)
 cd edge
@@ -44,7 +45,7 @@ swift run edge-agent --list-cameras
 ## Status
 
 - [x] Design
-- [ ] Backend foundation: global person registry with face/voice matching
+- [x] Backend foundation: global person registry with face/voice matching
 - [ ] Edge foundation: camera capture + face detection, gimbal driver interface,
       simulated gimbal, follow controller
 - [ ] `pocket-probe`: UVC pan/tilt/zoom/roll probe

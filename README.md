@@ -83,7 +83,8 @@ full hardware checklist.
       saved positions (`save` / `goto` / `room` / `find`)
 - [ ] 24/7 soak test (how long the Pocket 3 runs; stalls and recoveries)
 - [ ] Field-of-view calibration
-- [ ] Recorder (segmented 4K + proxy, rolling buffer)
+- [x] Recorder: 10-second MP4 pieces, rolling buffer, index (`--record DIR`)
+- [ ] Low-res proxy copy
 - [ ] Speech-to-text, speaker ID, sound events
 - [ ] Context engine, moments, storylines
 - [ ] Retention manager

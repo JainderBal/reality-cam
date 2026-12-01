@@ -23,6 +23,8 @@ struct Options {
     var snapshot: String?
     var motion = "smooth"
     var roomMemory: String?
+    var record: String?
+    var keepMinutes: Double = 5
 
     static let usage = """
         usage: edge-agent [--list-cameras] [--camera NAME] [--seconds N]
@@ -38,6 +40,8 @@ struct Options {
           --snapshot PATH  save the first frame as a JPEG (to check what the camera sees)
           --motion M       smooth (default: continuous, eased motion) or step (older
                            jump-and-stop motion, kept for comparison)
+          --record DIR     record 10-second MP4 pieces into DIR (rolling buffer)
+          --keep-minutes N keep the last N minutes of pieces (default 5; 0 = keep all)
           --room-memory P  file for saved positions and learned seats (default:
                            ~/Library/Application Support/reality-cam/room.json)
 
@@ -61,6 +65,10 @@ struct Options {
             case "--no-follow": options.directive = .hold
             case "--snapshot": options.snapshot = try value(for: arg, &it)
             case "--room-memory": options.roomMemory = try value(for: arg, &it)
+            case "--record": options.record = try value(for: arg, &it)
+            case "--keep-minutes":
+                guard let n = Double(try value(for: arg, &it)), n >= 0 else { throw UsageError("--keep-minutes needs a number >= 0") }
+                options.keepMinutes = n
             case "--motion":
                 let v = try value(for: arg, &it)
                 guard ["smooth", "step"].contains(v) else { throw UsageError("--motion needs smooth or step") }
@@ -152,6 +160,7 @@ final class FrameProcessor: @unchecked Sendable {
     private var lastPosition: PTZ?
     private var snapshotPath: String?
     private var lastSize = ""
+    var recorder: SegmentRecorder?
 
     init(pipeline: PerceptionPipeline, out: JSONLines, snapshotPath: String?) {
         self.pipeline = pipeline
@@ -224,6 +233,13 @@ final class FrameProcessor: @unchecked Sendable {
             }
         }
 
+        // Don't record the camera's brief portrait start-up before it switches
+        // to the requested landscape format.
+        if let recorder, CVPixelBufferGetWidth(pixels) >= CVPixelBufferGetHeight(pixels) {
+            do { try recorder.append(pixels, at: t) } catch {
+                FileHandle.standardError.write(Data("edge-agent: recording error: \(error)\n".utf8))
+            }
+        }
         do {
             if reset { pipeline.resetMotion() }
             let people = try detector.detectPeople(in: pixels)
@@ -306,6 +322,14 @@ do {
 }
 if options.directive == .wide { try? pipeline.setDirective(.wide) }
 let processor = FrameProcessor(pipeline: pipeline, out: out, snapshotPath: options.snapshot)
+if let dir = options.record {
+    do {
+        processor.recorder = try SegmentRecorder(
+            directory: URL(fileURLWithPath: dir), keepSeconds: options.keepMinutes > 0 ? options.keepMinutes * 60 : nil)
+    } catch {
+        fail("cannot record to \(dir): \(error)")
+    }
+}
 
 @Sendable func log(_ message: String) { FileHandle.standardError.write(Data("edge-agent: \(message)\n".utf8)) }
 
@@ -440,6 +464,7 @@ supervisor.start()
 if options.seconds > 0 {
     try await Task.sleep(for: .seconds(options.seconds))
     supervisor.stop()
+    try? processor.recorder?.finish()
 } else {
     while true { try await Task.sleep(for: .seconds(3600)) }
 }

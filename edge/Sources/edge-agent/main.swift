@@ -105,6 +105,13 @@ final class JSONLines: @unchecked Sendable {
     }
 }
 
+/// A problem the agent (or operator) should know about.
+struct HealthLine: Encodable {
+    let kind = "health"
+    let t: Double
+    let problem: String
+}
+
 struct GimbalLine: Encodable {
     let kind = "gimbal"
     let t: Double
@@ -132,6 +139,16 @@ final class FrameProcessor: @unchecked Sendable {
         self.pipeline = pipeline
         self.out = out
         self.snapshotPath = snapshotPath
+    }
+
+    private var pendingReset = false
+
+    /// Called from any thread; the pipeline forgets its motion state at the
+    /// start of the next frame (after a reconnect).
+    func submitReset() {
+        lock.lock()
+        pendingReset = true
+        lock.unlock()
     }
 
     /// Called from any thread; applied at the start of the next frame.
@@ -169,8 +186,11 @@ final class FrameProcessor: @unchecked Sendable {
         lock.lock()
         let directive = pendingDirective
         pendingDirective = nil
+        let reset = pendingReset
+        pendingReset = false
         lock.unlock()
         do {
+            if reset { pipeline.resetMotion() }
             if let directive { try pipeline.setDirective(directive) }
             let people = try detector.detectPeople(in: pixels)
             let result = try pipeline.process(people.faces, bodies: people.bodies, at: t)
@@ -223,64 +243,158 @@ guard let camera = Cameras.choose(matching: options.camera, from: cameras) else 
 guard await Cameras.requestAccess() else { fail(CameraError.permissionDenied.description) }
 
 let out = JSONLines()
-let gimbal: GimbalDriver
+let gimbalBox: SwappableGimbal?
 let pipeline: PerceptionPipeline
 if options.gimbal == "pocket3" {
     do {
-        gimbal = try UVCGimbal()
+        gimbalBox = SwappableGimbal(try UVCGimbal())
     } catch {
         fail(UVCError.pocket3Missing(devices: (try? USBDevices.list()) ?? []) + " (\(error))")
     }
     pipeline = PerceptionPipeline(
-        gimbal: gimbal, follow: FollowController(config: .pocket3),
+        gimbal: gimbalBox!, follow: FollowController(config: .pocket3),
         gimbalInterval: FollowConfig.pocket3Interval, directive: options.directive,
         smooth: options.motion == "smooth" ? SmoothFollower() : nil)
 } else {
-    gimbal = SimulatedGimbal()
+    gimbalBox = nil
     pipeline = PerceptionPipeline(
-        gimbal: gimbal, directive: options.directive,
+        gimbal: SimulatedGimbal(), directive: options.directive,
         smooth: options.motion == "smooth" ? SmoothFollower() : nil)
 }
 if options.directive == .wide { try? pipeline.setDirective(.wide) }
 let processor = FrameProcessor(pipeline: pipeline, out: out, snapshotPath: options.snapshot)
-let source: CameraSource
+
+@Sendable func log(_ message: String) { FileHandle.standardError.write(Data("edge-agent: \(message)\n".utf8)) }
+
+/// Owns the capture session and recovers the camera when its video stalls:
+/// a software unplug/replug (USB re-enumeration), then reopening the video
+/// and gimbal. Nobody has to touch the cable.
+final class CameraSupervisor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var source: CameraSource
+    private var camera: CameraInfo
+    private var recovering = false
+
+    init(camera: CameraInfo) throws {
+        self.camera = camera
+        source = try CameraSource(camera: camera) { pixels, time in processor.handle(pixels, time) }
+    }
+
+    var dimensions: VideoFormatChoice.Size { lock.withLock { source.dimensions } }
+    func start() { lock.withLock { source.start() } }
+    func stop() { lock.withLock { source.stop() } }
+
+    /// Returns true if the camera is streaming again.
+    @discardableResult
+    func recover(reason: String) -> Bool {
+        lock.lock()
+        if recovering { lock.unlock(); return false }
+        recovering = true
+        lock.unlock()
+        defer { lock.withLock { recovering = false } }
+
+        out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: reason))
+        guard camera.isPocket3 else {
+            log("\(reason): automatic recovery is only available for the Pocket 3")
+            return false
+        }
+        log("\(reason): resetting the camera over USB (software unplug/replug)")
+        lock.withLock { source.stop() }
+        do {
+            try IOKitUSBTransport(vendorID: UVCGimbal.pocket3VendorID, productID: UVCGimbal.pocket3ProductID).reenumerate()
+        } catch {
+            log("USB reset failed: \(error)")
+            out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "recovery_failed"))
+            return false
+        }
+        // Wait for it to come back as a camera.
+        let deadline = Date().addingTimeInterval(20)
+        var found: CameraInfo?
+        Thread.sleep(forTimeInterval: 1.5)
+        while Date() < deadline, found == nil {
+            found = Cameras.list().first(where: \.isPocket3)
+            if found == nil { Thread.sleep(forTimeInterval: 0.5) }
+        }
+        guard let found else {
+            log("camera did not come back after the USB reset")
+            out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "recovery_failed"))
+            return false
+        }
+        do {
+            if let gimbalBox { gimbalBox.replace(with: try UVCGimbal()) }
+            let newSource = try CameraSource(camera: found) { pixels, time in processor.handle(pixels, time) }
+            lock.withLock {
+                camera = found
+                source = newSource
+            }
+            processor.submitReset()
+            newSource.start()
+        } catch {
+            log("reopening the camera failed: \(error)")
+            out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "recovery_failed"))
+            return false
+        }
+        log("camera recovered")
+        out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "recovered"))
+        return true
+    }
+}
+
+let supervisor: CameraSupervisor
 do {
-    source = try CameraSource(camera: camera) { pixels, time in processor.handle(pixels, time) }
+    supervisor = try CameraSupervisor(camera: camera)
 } catch {
     fail("\(error)")
 }
 
 let gimbalName = options.gimbal == "pocket3" ? "Pocket 3 gimbal over USB" : "simulated gimbal"
-FileHandle.standardError.write(Data("edge-agent: using \(camera.name) (requested \(source.dimensions)), \(gimbalName), follow: \(options.directive.mode), motion: \(options.motion)\n".utf8))
+log("using \(camera.name) (requested \(supervisor.dimensions)), \(gimbalName), follow: \(options.directive.mode), motion: \(options.motion)")
 
 // Directives from stdin (the agent's control channel). Stops at end of input.
+// Besides follow directives, "recover" resets the camera on demand.
 Thread.detachNewThread {
     while let line = readLine() {
-        guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { continue }
+        if trimmed.lowercased() == "recover" {
+            supervisor.recover(reason: "recover_requested")
+            continue
+        }
         do {
-            processor.submit(try DirectiveParser.parse(line))
+            processor.submit(try DirectiveParser.parse(trimmed))
         } catch {
-            FileHandle.standardError.write(Data("edge-agent: \(error)\n".utf8))
+            log("\(error)")
         }
     }
 }
 
-// Progress every 2 seconds, so "no faces" and "no frames" are distinguishable.
+// Progress every 2 seconds, so "no faces" and "no frames" are distinguishable,
+// and the stall watchdog: under 5 fps for 6 s triggers a USB reset (seen on
+// the Pocket 3 after long sessions: frames stop or arrive scrambled).
 Thread.detachNewThread {
+    var watchdog = StallWatchdog()
     while true {
         Thread.sleep(forTimeInterval: 2)
         let stats = processor.takeStats()
+        let fps = Double(stats.frames) / 2
         let position = stats.position.map { String(format: ", gimbal pan %.1f tilt %.1f zoom %d", $0.pan, $0.tilt, $0.zoom) } ?? ""
-        FileHandle.standardError.write(Data(String(
-            format: "edge-agent: %.1f fps, %d face detections%@\n",
-            Double(stats.frames) / 2, stats.faces, position).utf8))
+        log(String(format: "%.1f fps, %d face detections%@", fps, stats.faces, position))
+        switch watchdog.observe(fps: fps, at: Date().timeIntervalSince1970) {
+        case .ok: break
+        case .recover:
+            log("WARNING camera video has stalled (under 5 fps for 6 s)")
+            supervisor.recover(reason: "video_stalled")
+        case .giveUp:
+            log("WARNING camera video keeps stalling; giving up automatic recovery. Power-cycle the camera.")
+            out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "gave_up"))
+        }
     }
 }
 
-source.start()
+supervisor.start()
 if options.seconds > 0 {
     try await Task.sleep(for: .seconds(options.seconds))
-    source.stop()
+    supervisor.stop()
 } else {
     while true { try await Task.sleep(for: .seconds(3600)) }
 }

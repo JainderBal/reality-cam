@@ -153,3 +153,52 @@ placement: rotate the camera ~70° to its right and aim back at the room
 (≈105° of travel each way). Still smoother-than-before but not yet as smooth
 as DJI's own ActiveTrack, which runs at the camera's full frame rate with
 speed (not position) control.
+
+### 2026-12-01: room tracking (walking around, standing up, leaving frame)
+
+Changes tested: full pan range (-35…215°; the 0° floor measured earlier was
+likely left over from the roll quirk and no longer reproduces), tilt range
+±75° while following (the ±30° cap stopped it following someone standing
+up), face framed 38% down the frame, whole-body fallback, prediction of the
+subject's movement, and sweeping the room when they are lost.
+
+Live, 40 s each, gimbal sampled read-only at 10 Hz:
+
+| | Before | After |
+|---|---|---|
+| Time on the subject | 23 of 40 s (lost for 17 s) | **37 of 40 s** |
+| Longest loss | 17 s | **1.7 s** (found again by the room sweep) |
+| Mean change in speed | 86 °/s² (wobbling) | 61 °/s² |
+
+Prediction must judge the subject's motion from where the camera was
+aimed when the frame was taken (~0.25 s earlier), not where it is aimed
+now: the naive version overshot by ~45° live and wobbled 5 times in a
+simulation with the Pocket 3's real delay. Settings are tuned in that
+realistic-delay simulation (gain 2.0, prediction 0.8, picture delay 0.25 s).
+
+Right-hand pan is limited to 215° (35° right of forward) by the camera
+itself; DJI's spec lists -235°…+58° controllable from forward.
+
+#### Field of view and tilt
+
+DJI's 80° field of view is diagonal: ~72° wide and ~45° tall in 16:9. The
+80°/50° placeholders over-corrected by ~11%, most visibly as tilt swings
+(up to 75° and back within seconds, 17 reversals in 40 s). With the
+corrected field of view and gentler tilt (70% gain, 40% prediction, a
+larger deadzone for head bobs), a seated run had 6 tilt reversals. Standing
+up close to the camera has not been re-tested since.
+
+### 2026-12-01: recovering a stalled camera without unplugging it
+
+After a long session the Pocket 3's video stalled: scrambled frames, then
+0 fps, while gimbal control still worked. Previously only a power cycle
+fixed this. A **USB re-enumeration** (`pocket-probe reset`, a software
+unplug/replug) recovered it in ~1 s, and the picture came back as a clean
+full-frame 1920x1080.
+
+`edge-agent` now does this automatically: if video stays under 5 fps for
+6 s it re-enumerates the camera, waits for it to return, reopens the video
+and gimbal and carries on (at most 3 times in 10 minutes, then it reports
+`gave_up`). Health events are emitted as `{"kind":"health","problem":...}`.
+Tested live by forcing a reset mid-run (`recover` on stdin): back in 1.7 s,
+30 fps within ~4 s, still tracking the person.

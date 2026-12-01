@@ -57,9 +57,13 @@ struct FollowRun {
 /// `facePan(t)`, at 30 fps for `seconds`.
 func simulateFollow(
     config: FollowConfig, interval: Double, seconds: Double = 6,
-    start: Double = 180, smooth: SmoothFollower? = nil, facePan: (Double) -> Double
+    start: Double = 180, smooth: SmoothFollower? = nil,
+    commandLatency: Double = 0.05, captureDelay: Double = 0, facePan: (Double) -> Double
 ) throws -> FollowRun {
-    let gimbal = LaggyGimbal(start: PTZ(pan: start, tilt: 0, zoom: 100))
+    let gimbal = LaggyGimbal(start: PTZ(pan: start, tilt: 0, zoom: 100), latency: commandLatency)
+    // Camera pan over time, so a frame can show where the camera was
+    // `captureDelay` seconds ago (capture + processing delay).
+    var panHistory: [(t: Double, pan: Double)] = []
     let pipeline = PerceptionPipeline(
         gimbal: gimbal, follow: FollowController(config: config), gimbalInterval: interval, smooth: smooth)
     let dt = 1.0 / 30
@@ -68,7 +72,9 @@ func simulateFollow(
     let deadzoneDegrees = config.deadzone * config.horizontalFOV
     for frame in 0..<Int(seconds / dt) {
         let t = Double(frame) * dt
-        error = facePan(t) - gimbal.current.pan
+        panHistory.append((t, gimbal.current.pan))
+        let seenPan = panHistory.last { $0.t <= t - captureDelay }?.pan ?? panHistory[0].pan
+        error = facePan(t - captureDelay) - seenPan
         maxError = max(maxError, abs(error))
         let x = 0.5 + error / config.horizontalFOV
         let face = FaceDetection(box: NormRect(x: x - 0.05, y: 0.35, width: 0.1, height: 0.1), confidence: 0.9)
@@ -182,22 +188,48 @@ func walkAndPause(_ t: Double) -> Double {
             if let next = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.5, y: 0.0),
                                           current: cmd ?? PTZ(pan: 180), limits: .pocket3) { cmd = next }
         }
-        #expect(try #require(cmd).tilt <= 30)
+        #expect(try #require(cmd).tilt <= 75)
     }
 
-    @Test func coastsBrieflyThenStops() throws {
+    @Test func coastsThenSearchesTowardsWhereTheyWent() throws {
         let follower = SmoothFollower()
-        var aim = PTZ(pan: 100)  // room to move right without reaching the 215° limit
+        var aim = PTZ(pan: -30)  // plenty of room to move right before the 215° limit
         // Subject to the right for 1 s, then gone.
         for i in 0..<30 {
-            _ = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.8, y: 0.5), current: aim, limits: .pocket3)
+            _ = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.8, y: 0.38), current: aim, limits: .pocket3)
             aim = follower.aim ?? aim
         }
-        let speedWhenLost = follower.velocity.pan
         _ = follower.update(at: 1.1, target: nil, current: aim, limits: .pocket3)
         #expect(follower.velocity.pan > 0)  // still moving right briefly
+        #expect(!follower.isSearching)
         for i in 0..<60 { _ = follower.update(at: 1.1 + Double(i + 1) / 30, target: nil, current: aim, limits: .pocket3) }
-        #expect(abs(follower.velocity.pan) < 0.01 * max(speedWhenLost, 1))  // then stopped
+        #expect(follower.isSearching)
+        #expect(follower.velocity.pan > 0)  // sweeping right, the way they went
+    }
+
+    @Test func searchReversesAtTheLimit() throws {
+        let follower = SmoothFollower()
+        _ = follower.update(at: 0, target: FramePoint(x: 0.9, y: 0.38), current: PTZ(pan: 210), limits: .pocket3)
+        var reversed = false
+        for i in 1..<600 {
+            _ = follower.update(at: Double(i) / 30, target: nil, current: PTZ(pan: 210), limits: .pocket3)
+            if follower.isSearching, follower.velocity.pan < 0 { reversed = true }
+        }
+        #expect(reversed)
+    }
+
+    @Test func stopsWhenSearchIsOff() throws {
+        var config = SmoothFollowConfig()
+        config.searchSeconds = 0
+        let follower = SmoothFollower(config: config)
+        var aim = PTZ(pan: 100)
+        for i in 0..<30 {
+            _ = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.8, y: 0.38), current: aim, limits: .pocket3)
+            aim = follower.aim ?? aim
+        }
+        for i in 0..<60 { _ = follower.update(at: 1.0 + Double(i) / 30, target: nil, current: aim, limits: .pocket3) }
+        #expect(!follower.isSearching)
+        #expect(abs(follower.velocity.pan) < 0.5)
     }
 
     @Test func doesNotSendTinyChanges() throws {
@@ -206,8 +238,8 @@ func walkAndPause(_ t: Double) -> Double {
         var sent: [PTZ] = []
         var last = PTZ(pan: 180)
         for i in 0..<30 {
-            if let next = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.54, y: 0.5), current: PTZ(pan: 180), limits: .pocket3) {
-                #expect(abs(next.pan - last.pan) >= 1)
+            if let next = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.54, y: 0.38), current: PTZ(pan: 180), limits: .pocket3) {
+                #expect(max(abs(next.pan - last.pan), abs(next.tilt - last.tilt)) >= 1)
                 last = next
                 sent.append(next)
             }
@@ -263,3 +295,70 @@ func walkAndPause(_ t: Double) -> Double {
     }
 }
 
+
+
+@Suite struct RoomScenarioTests {
+    @Test func findsPersonWhoWalkedOutOfFrame() throws {
+        // Darts 120° to the camera's left in 1 s (faster than it follows),
+        // then stays there. The camera should search and end up on them.
+        let run = try simulateFollow(config: .pocket3, interval: 0, seconds: 14, smooth: SmoothFollower()) { t in
+            t < 0.5 ? 180 : 180 - 120 * min(t - 0.5, 1)
+        }
+        #expect(run.finalError < 5)
+    }
+
+    @Test func tiltsUpWhenPersonStandsUp() throws {
+        // Face stays near the top of the frame (standing close to a low camera).
+        let follower = SmoothFollower()
+        var aim = PTZ(pan: 180, tilt: 0)
+        for i in 0..<90 {
+            // As the camera tilts up, the face moves down the frame.
+            let faceTilt = 45.0
+            let y = 0.38 - (faceTilt - aim.tilt) / 50
+            if let next = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.5, y: max(y, 0)), current: aim, limits: .pocket3) {
+                aim = next
+            }
+        }
+        #expect(aim.tilt > 35)  // well past the old 30° cap
+        #expect(abs(aim.tilt - 45) < 6)
+    }
+}
+
+@Suite struct RealisticDelayTests {
+    // Delays like the real Pocket 3 path: command lag + capture/processing.
+    let lag = (command: 0.15, capture: 0.1)
+
+    @Test func defaultsDoNotWobbleAtRealisticDelay() throws {
+        let walk = try simulateFollow(config: .pocket3, interval: 0, seconds: 7, smooth: SmoothFollower(),
+                                      commandLatency: lag.command, captureDelay: lag.capture, facePan: walkAndPause)
+        let jump = try simulateFollow(config: .pocket3, interval: 0, seconds: 6, smooth: SmoothFollower(),
+                                      commandLatency: lag.command, captureDelay: lag.capture) { _ in 150 }
+        #expect(walk.overshoots == 0)
+        #expect(jump.overshoots == 0)
+        #expect(walk.meanAcceleration < 20)
+        #expect(walk.maxError < 10)
+        #expect(jump.finalError < 3)
+    }
+
+    @Test func predictionHelpsAtRealisticDelay() throws {
+        var off = SmoothFollowConfig()
+        off.predictionGain = 0
+        let without = try simulateFollow(config: .pocket3, interval: 0, seconds: 7, smooth: SmoothFollower(config: off),
+                                         commandLatency: lag.command, captureDelay: lag.capture, facePan: walkAndPause)
+        let with = try simulateFollow(config: .pocket3, interval: 0, seconds: 7, smooth: SmoothFollower(),
+                                      commandLatency: lag.command, captureDelay: lag.capture, facePan: walkAndPause)
+        #expect(with.maxError < without.maxError)
+    }
+
+    /// The live bug: estimating the subject from the current aim (no delay
+    /// compensation) makes the camera's own motion look like the subject
+    /// moving, and it overshoots. Guards against reintroducing it.
+    @Test func ignoringPictureDelayWobbles() throws {
+        var naive = SmoothFollowConfig()
+        naive.pictureDelay = 0
+        naive.gain = 2.5
+        let run = try simulateFollow(config: .pocket3, interval: 0, seconds: 7, smooth: SmoothFollower(config: naive),
+                                     commandLatency: lag.command, captureDelay: lag.capture, facePan: walkAndPause)
+        #expect(run.overshoots >= 3)
+    }
+}

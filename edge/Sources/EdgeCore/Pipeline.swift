@@ -31,6 +31,12 @@ public final class PerceptionPipeline {
     private var lastStatus: FollowStatus?
     private var lastTargetPoint: FramePoint?
     private var lastTargetTime: Double?
+    private var lastResyncCheck: Double?
+    /// Re-read the real gimbal position this often (s) while following
+    /// smoothly, and snap the aim to it if they differ by more than
+    /// `resyncDegrees` (e.g. the camera ignored a command).
+    public var resyncInterval = 0.5
+    public var resyncDegrees = 8.0
 
     public init(
         gimbal: GimbalDriver,
@@ -68,6 +74,14 @@ public final class PerceptionPipeline {
         public var status: FollowStatus?
     }
 
+    /// Forget motion state, e.g. after the camera was reconnected and its
+    /// position may have changed. The directive is kept.
+    public func resetMotion() {
+        smooth?.reset()
+        lastTargetPoint = nil
+        lastGimbalCommandAt = nil
+    }
+
     /// Change what the camera follows. `.wide` zooms out immediately.
     public func setDirective(_ new: FollowDirective) throws {
         directive = new
@@ -98,7 +112,7 @@ public final class PerceptionPipeline {
         if let seen = lastTargetTime, t - seen > memorySeconds { lastTargetPoint = nil }
 
         var point: FramePoint?
-        let state: FollowState
+        var state: FollowState
         switch directive {
         case .hold, .wide:
             state = .idle
@@ -132,6 +146,10 @@ public final class PerceptionPipeline {
             lastTargetPoint = point
             lastTargetTime = t
         }
+        // The smooth follower sweeps the room when the subject is lost.
+        if point == nil, directive != .hold, directive != .wide, smooth?.isSearching == true {
+            state = .searching
+        }
 
         var result = FrameResult(observations: observations, gimbalMove: nil, status: nil)
         let status = FollowStatus(t: t, mode: directive.mode, target: directive.trackID ?? followedTrackID, state: state)
@@ -142,10 +160,23 @@ public final class PerceptionPipeline {
 
         if let smooth {
             guard directive != .hold, directive != .wide else { return result }
+            if let aim = smooth.aim, t - (lastResyncCheck ?? -.infinity) >= resyncInterval {
+                lastResyncCheck = t
+                let actual = try gimbal.position()
+                if abs(actual.pan - aim.pan) > resyncDegrees || abs(actual.tilt - aim.tilt) > resyncDegrees {
+                    smooth.resync(to: actual)
+                }
+            }
             let current = try smooth.aim ?? gimbal.position()
             if let next = smooth.update(at: t, target: point, current: current, limits: gimbal.limits) {
                 try gimbal.move(to: next)
                 result.gimbalMove = next
+            }
+            // Searching starts inside update(); report it on the same frame.
+            if point == nil, smooth.isSearching, state != .searching, directive != .hold, directive != .wide {
+                let searching = FollowStatus(t: t, mode: directive.mode, target: status.target, state: .searching)
+                result.status = searching
+                lastStatus = searching
             }
             return result
         }
@@ -178,7 +209,8 @@ public final class PerceptionPipeline {
     private func nearestBodyHead(_ bodies: [NormRect]) -> FramePoint? {
         guard let last = lastTargetPoint else { return nil }
         return bodies
-            .map { FramePoint(x: $0.x + $0.width / 2, y: $0.y + 0.15 * $0.height) }
+            // Head: near the top of a body box (whole or upper body).
+            .map { FramePoint(x: $0.x + $0.width / 2, y: $0.y + 0.1 * $0.height) }
             .filter { distance($0, last) <= reacquireDistance }
             .min { distance($0, last) < distance($1, last) }
     }

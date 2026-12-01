@@ -56,6 +56,7 @@ swift run pocket-probe list          # find it (2ca3:0023)
 swift run pocket-probe info          # controls + ranges
 swift run pocket-probe test          # move each axis, read back, time it
 swift run pocket-probe activetrack   # how DJI ActiveTrack reacts to our moves
+swift run pocket-probe reset         # software unplug/replug if the video stalls
 ```
 
 See [docs/pocket3-hardware-test.md](docs/pocket3-hardware-test.md) for the
@@ -72,6 +73,10 @@ full hardware checklist.
       [results](docs/pocket3-hardware-test.md#results))
 - [x] Agent-driven following on the real Pocket 3 (`auto` / `follow <track>` /
       `hold` / `wide`, sent by the agent on stdin)
+- [x] Room tracking: follows people walking around, standing up, and finds
+      them again after they leave frame
+- [x] Recovers a stalled camera automatically (software unplug/replug)
+- [ ] Room-aware framing: door watch, seats, 24/7 operation
 - [ ] Field-of-view calibration
 - [ ] Recorder (segmented 4K + proxy, rolling buffer)
 - [ ] Speech-to-text, speaker ID, sound events

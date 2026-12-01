@@ -12,10 +12,10 @@ public struct FramePoint: Equatable, Sendable {
 }
 
 public struct FollowConfig: Equatable, Sendable {
-    /// Horizontal / vertical field of view at 1x zoom, in degrees.
-    /// Placeholders until measured on the Pocket 3 in webcam mode.
-    public var horizontalFOV: Double = 80
-    public var verticalFOV: Double = 50
+    /// Horizontal / vertical field of view at 1x zoom, in degrees. The
+    /// Pocket 3's 80° is diagonal: ~72° wide, ~45° tall in 16:9.
+    public var horizontalFOV: Double = 72
+    public var verticalFOV: Double = 45
     /// No correction while the target is within this fraction of the frame
     /// from the centre, so the camera doesn't hunt.
     public var deadzone: Double = 0.08

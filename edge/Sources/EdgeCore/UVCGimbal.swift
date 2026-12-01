@@ -8,9 +8,10 @@ public final class UVCGimbal: GimbalDriver {
 
     public let transport: USBControlTransport
     public let layout: UVCLayout
-    /// Lowest pan the Pocket 3 actually reaches. It reports -35° but stops at
-    /// 0° (measured 2026-12-01; see docs/pocket3-hardware-test.md).
-    public static let pocket3PanFloor = 0.0
+    /// Optional pan floor for the Pocket 3. nil: use the reported -35°.
+    /// (An earlier session measured a 0° floor; later tests reached -35°
+    /// reliably, so that was likely left over from the roll quirk.)
+    public static let pocket3PanFloor: Double? = nil
 
     /// Usable range: what the device reports, narrowed by any known quirks.
     public let limits: GimbalLimits
@@ -141,6 +142,13 @@ public final class IOKitUSBTransport: USBControlTransport {
     }
 
     deinit { cuvc_close(device) }
+
+    /// Software unplug/replug (see `cuvc_reenumerate`). Don't use this
+    /// transport afterwards; open a new one once the device is back.
+    public func reenumerate() throws {
+        let code = cuvc_reenumerate(device)
+        guard code == 0 else { throw UVCError.transfer(code: code, message: String(cString: cuvc_error_string(code))) }
+    }
 
     public func get(requestType: UInt8, request: UInt8, value: UInt16, index: UInt16, length: Int) throws -> [UInt8] {
         var buffer = [UInt8](repeating: 0, count: length)

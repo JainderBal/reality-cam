@@ -158,7 +158,7 @@ final class FakePocket3: USBControlTransport {
     }
 
     @Test func pocket3PanFloorNarrowsReportedRange() throws {
-        let gimbal = try UVCGimbal(transport: FakePocket3(), panFloor: UVCGimbal.pocket3PanFloor)
+        let gimbal = try UVCGimbal(transport: FakePocket3(), panFloor: 0)
         #expect(gimbal.reportedLimits?.pan == -35...215)
         #expect(gimbal.limits.pan == 0...215)
         try gimbal.move(to: PTZ(pan: -15, tilt: 0, zoom: 100))

@@ -29,10 +29,9 @@ public struct GimbalLimits: Equatable, Sendable {
         self.zoom = zoom
     }
 
-    /// Usable ranges of the Osmo Pocket 3 in webcam (UVC) mode, measured on
-    /// hardware. The camera reports pan -35…215° but stops at 0°; ~180° faces
-    /// forward, so it can turn 180° left but only 35° right from forward.
-    public static let pocket3 = GimbalLimits(pan: 0...215, tilt: -90...90, zoom: 100...400)
+    /// Ranges of the Osmo Pocket 3 in webcam (UVC) mode, measured on hardware.
+    /// ~180° faces forward, so it can turn 215° left but only 35° right.
+    public static let pocket3 = GimbalLimits(pan: -35...215, tilt: -90...90, zoom: 100...400)
 
     public func clamp(_ ptz: PTZ) -> PTZ {
         PTZ(

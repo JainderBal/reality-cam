@@ -224,3 +224,33 @@ Live, 30 s of standing up and crouching low at the side:
 
 Standing very close to the camera still reaches the 75° tilt cap (the
 person is nearly straight above the lens).
+
+### 2026-12-01: room mode (door watch, seats, find)
+
+Setup: camera turned to face the room's entrance; `save door` with the door
+in view (pan 213.7°, tilt 6.4°), then `room door`. Two minutes: sit, leave
+through the door, stay out, come back, sit.
+
+| Time | Behaviour |
+|---|---|
+| 0 s | watching the door, then picked the person up |
+| 12.9–22.9 s | seated (no flicker after the hysteresis fix) |
+| 88.7 s | lost as they left; swept the room for 8 s |
+| 96.7 s | returned to the door (watching) |
+| 97.3 s | picked them up as they came back in |
+
+Seats are learned when someone settles for 3 s (stays "seated" until they
+move more than 8°; returning to the same seat within 2 minutes is not a new
+visit). An earlier run without those rules flickered between seated and
+tracking every few seconds and over-counted visits.
+
+`find` sweeps the room for someone who hasn't been seen yet: it found the
+person within 2 s live.
+
+Scrambled frames: every capture start produced 1–2 scrambled frames while
+the camera switches to landscape (6 of 6 starts), then clean video.
+`FrameQuality.looksScrambled` (black top/bottom thirds, bright middle)
+skips them; if they persist the watchdog resets the camera. A camera
+temperature is not readable over USB: the only vendor extension unit (2
+selectors, 16 bytes) looks like a command mailbox, not a sensor (read-only
+scan).

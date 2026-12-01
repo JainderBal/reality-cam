@@ -176,6 +176,18 @@ int32_t cuvc_request(cuvc_device *device, uint8_t bm_request_type, uint8_t reque
     return kr;
 }
 
+int32_t cuvc_reenumerate(cuvc_device *device) {
+    if (!device->opened) {
+        IOReturn open = (*device->interface)->USBDeviceOpen(device->interface);
+        if (debug_enabled()) fprintf(stderr, "cuvc: USBDeviceOpen for re-enumerate -> 0x%08x\n", open);
+        if (open == kIOReturnSuccess) device->opened = 1;
+    }
+    IOReturn kr = (*device->interface)->USBDeviceReEnumerate(device->interface, 0);
+    if (debug_enabled()) fprintf(stderr, "cuvc: USBDeviceReEnumerate -> 0x%08x\n", kr);
+    if (kr == kIOReturnSuccess) device->opened = 0;  // the device is gone; don't close it
+    return kr;
+}
+
 #pragma clang diagnostic pop
 
 const char *cuvc_error_string(int32_t error) {

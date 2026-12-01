@@ -18,6 +18,7 @@ let usage = """
       info                         controls the camera advertises, ranges, current position
       move [--pan D] [--tilt D] [--zoom Z]
                                    move to an absolute position (degrees; zoom 100-400)
+      reset                        software unplug/replug (recovers a stalled video stream)
       home                         level the camera: tilt 0, widest zoom (keeps pan)
       test                         move each axis a little, read back, report timing
       activetrack                  guided test: does ActiveTrack hold or fight our moves?
@@ -261,6 +262,25 @@ do {
         try g.move(to: target)
         let settled = try waitUntilSettled(g, at: target)
         print("\(settled.reached ? "level" : "did NOT settle"): \(fmt(settled.final))")
+    case "reset":
+        let f = try flags(rest, allowed: ["--vid", "--pid"])
+        let vid = try f["--vid"].map(hex16) ?? UVCGimbal.pocket3VendorID
+        let pid = try f["--pid"].map(hex16) ?? UVCGimbal.pocket3ProductID
+        try IOKitUSBTransport(vendorID: vid, productID: pid).reenumerate()
+        print("Re-enumerating: the camera disconnects and reconnects in a few seconds.")
+        let start = Date()
+        var back = false
+        Thread.sleep(forTimeInterval: 1)
+        while Date().timeIntervalSince(start) < 20 {
+            if (try? USBDevices.list())?.contains(where: { $0.vendorID == vid && $0.productID == pid }) == true {
+                back = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        print(back
+              ? String(format: "Back after %.1fs.", Date().timeIntervalSince(start))
+              : "Not back after 20 s; check the camera's screen (it may be asking for a USB mode).")
     case "test":
         try test(try openGimbal(try flags(rest, allowed: ["--vid", "--pid"])))
     case "activetrack":

@@ -34,6 +34,12 @@ int32_t cuvc_request(cuvc_device *device, uint8_t bm_request_type, uint8_t reque
                      uint16_t value, uint16_t index, void *data, uint16_t length,
                      uint32_t *transferred);
 
+/// Make macOS drop and re-detect the device, as if it were unplugged and
+/// plugged back in, without touching the cable. Used to recover a camera
+/// whose video stream has stalled. The handle is unusable afterwards.
+/// Returns 0 or an IOKit error code.
+int32_t cuvc_reenumerate(cuvc_device *device);
+
 /// Human-readable message for an IOKit error code.
 const char *cuvc_error_string(int32_t error);
 

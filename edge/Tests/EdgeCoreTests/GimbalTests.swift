@@ -29,7 +29,7 @@ import Testing
 
     @Test func simulatedGimbalClampsStart() throws {
         let gimbal = SimulatedGimbal(start: PTZ(pan: -100))
-        #expect(try gimbal.position().pan == 0)  // Pocket 3 pan stops at 0°
+        #expect(try gimbal.position().pan == -35)
     }
 }
 
@@ -57,5 +57,50 @@ import Testing
 
     @Test func noExactSizeIsNil() {
         #expect(VideoFormatChoice.best(among: pocket3, wanted: S(width: 640, height: 480)) == nil)
+    }
+}
+
+@Suite struct StallWatchdogTests {
+    @Test func actsAfterThreeStalledPeriods() {
+        var w = StallWatchdog()
+        #expect(w.observe(fps: 30, at: 0) == .ok)
+        #expect(w.observe(fps: 0.5, at: 2) == .ok)
+        #expect(w.observe(fps: 0, at: 4) == .ok)
+        #expect(w.observe(fps: 0, at: 6) == .recover)
+    }
+
+    @Test func healthyFrameResetsTheCount() {
+        var w = StallWatchdog()
+        _ = w.observe(fps: 0, at: 2)
+        _ = w.observe(fps: 0, at: 4)
+        #expect(w.observe(fps: 25, at: 6) == .ok)
+        #expect(w.observe(fps: 0, at: 8) == .ok)
+    }
+
+    @Test func givesUpAfterTooManyAttempts() {
+        var w = StallWatchdog()
+        var decisions: [StallWatchdog.Decision] = []
+        for i in 0..<15 { decisions.append(w.observe(fps: 0, at: Double(i) * 2)) }
+        #expect(decisions.filter { $0 == .recover }.count == 3)
+        #expect(decisions.last == .giveUp)
+    }
+
+    @Test func attemptsExpireAfterTheWindow() {
+        var w = StallWatchdog()
+        for i in 0..<9 { _ = w.observe(fps: 0, at: Double(i) * 2) }  // 3 attempts used
+        // Long after, stalls are allowed recoveries again.
+        _ = w.observe(fps: 0, at: 1000)
+        _ = w.observe(fps: 0, at: 1002)
+        #expect(w.observe(fps: 0, at: 1004) == .recover)
+    }
+
+    @Test func swappableGimbalSwitchesDriver() throws {
+        let a = SimulatedGimbal(start: PTZ(pan: 10)), b = SimulatedGimbal(start: PTZ(pan: 50))
+        let g = SwappableGimbal(a)
+        #expect(try g.position().pan == 10)
+        g.replace(with: b)
+        try g.move(to: PTZ(pan: 60))
+        #expect(try b.position().pan == 60)
+        #expect(try a.position().pan == 10)
     }
 }

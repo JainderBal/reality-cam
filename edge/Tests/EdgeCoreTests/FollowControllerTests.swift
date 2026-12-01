@@ -18,9 +18,9 @@ import Testing
     }
 
     @Test func targetRightPansRight() throws {
-        // 0.1 of frame right of centre = 8 degrees error at 80° FOV, 0.6 gain -> 4.8°.
+        // 0.1 of frame right of centre = 7.2° error at 72° FOV, 0.6 gain -> 4.32°.
         let next = try #require(controller.next(current: forward, target: FramePoint(x: 0.6, y: 0.5), limits: limits))
-        #expect(abs(next.pan - 184.8) < 1e-9)
+        #expect(abs(next.pan - 184.32) < 1e-9)
         #expect(next.tilt == 0)
     }
 

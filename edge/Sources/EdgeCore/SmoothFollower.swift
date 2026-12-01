@@ -2,34 +2,58 @@ import Foundation
 
 /// Settings for `SmoothFollower`.
 public struct SmoothFollowConfig: Equatable, Sendable {
-    /// Field of view at 1x zoom, in degrees (placeholders until calibrated).
-    public var horizontalFOV: Double = 80
-    public var verticalFOV: Double = 50
-    /// Speed command per degree of error (1/s). Higher reacts faster.
-    public var gain: Double = 2.5
-    /// Top speed, deg/s.
-    public var maxSpeed: Double = 60
+    /// Field of view at 1x zoom, in degrees. The Pocket 3's 80° is diagonal;
+    /// in a 16:9 frame that is ~72° wide and ~45° tall.
+    public var horizontalFOV: Double = 72
+    public var verticalFOV: Double = 45
+    /// Speed command per degree of error (1/s). Higher reacts faster; tuned
+    /// with prediction at the Pocket 3's measured delay so it doesn't wobble.
+    public var gain: Double = 2.0
+    /// How much of the subject's own estimated speed to add, so the camera
+    /// leads a walking person instead of always catching up (0 = off).
+    public var predictionGain: Double = 0.8
+    /// Top speed, deg/s (the Pocket 3 can do 180).
+    public var maxSpeed: Double = 90
     /// How quickly speed may change, deg/s². Lower is smoother.
-    public var maxAcceleration: Double = 150
-    /// Error (fraction of the frame from centre) treated as "close enough";
-    /// speed ramps up smoothly beyond it instead of switching on.
+    public var maxAcceleration: Double = 180
+    /// Error (fraction of the frame from the framing point) treated as
+    /// "close enough"; speed ramps up smoothly beyond it.
     public var softDeadzone: Double = 0.03
+    /// Tilt is gentler than pan: sitting and standing are quick, short moves
+    /// that prediction overshoots, and small head bobs shouldn't move it.
+    public var tiltGainScale: Double = 0.7
+    public var tiltPredictionScale: Double = 0.4
+    public var tiltDeadzone: Double = 0.06
+    /// Where the subject's face should sit in the frame (0…1 from the left /
+    /// top). 0.38 down leaves headroom, as a camera operator would.
+    public var framing = FramePoint(x: 0.5, y: 0.38)
     /// Smoothing of the subject's position between frames (0…1; 1 = none).
     public var positionSmoothing: Double = 0.35
     /// Smallest change worth sending; the Pocket 3 ignores less than 1°.
     public var minimumStep: Double = 1.0
-    /// Tilt range allowed while following, so it never ends up on the ceiling.
-    public var followTilt: ClosedRange<Double> = -30...30
+    /// Tilt range allowed while following (the camera itself allows ±90°).
+    public var followTilt: ClosedRange<Double> = -75...75
     /// Keep moving at a decaying speed for this long after losing the subject.
     public var coastSeconds: Double = 0.6
+    /// Then sweep the room for up to this long looking for them (0 = never).
+    public var searchSeconds: Double = 20
+    /// Pan speed while sweeping, deg/s.
+    public var searchSpeed: Double = 30
+    /// How far behind its aim the camera's picture is (command delay plus
+    /// capture/processing delay), in seconds. The subject's position in the
+    /// room is estimated from where the camera was aimed this long ago;
+    /// using the current aim makes the camera's own motion look like the
+    /// subject moving, which overshoots.
+    public var pictureDelay: Double = 0.25
 
     public init() {}
 }
 
 /// Follows a subject the way a camera operator does: steers a moving aim
-/// point at a controlled speed that ramps up and down, and sends small
-/// position updates every frame. This avoids the stop-start motion of
-/// sending a large jump a few times a second.
+/// point at a controlled speed that ramps up and down, leads a moving subject,
+/// and sends small position updates every frame. When the subject is lost it
+/// keeps going briefly, then sweeps the room (towards the side they left
+/// first) until they are found again.
 ///
 /// The error is measured from the image (where the subject is in the frame),
 /// so lag between the aim point and the real camera is corrected naturally.
@@ -37,10 +61,16 @@ public final class SmoothFollower {
     public var config: SmoothFollowConfig
     public private(set) var aim: PTZ?
     public private(set) var velocity = (pan: 0.0, tilt: 0.0)
+    /// True while sweeping the room for a lost subject.
+    public private(set) var isSearching = false
     private var lastSent: PTZ?
     private var lastTime: Double?
     private var lastSeen: Double?
     private var filtered: FramePoint?
+    private var subjectWorld: (pan: Double, tilt: Double)?
+    private var subjectVelocity = (pan: 0.0, tilt: 0.0)
+    private var searchDirection = 1.0
+    private var aimHistory: [(t: Double, pan: Double, tilt: Double)] = []
 
     public init(config: SmoothFollowConfig = SmoothFollowConfig()) {
         self.config = config
@@ -54,10 +84,31 @@ public final class SmoothFollower {
         lastTime = nil
         lastSeen = nil
         filtered = nil
+        subjectWorld = nil
+        subjectVelocity = (0, 0)
+        isSearching = false
+        aimHistory = []
     }
 
-    /// One frame. `target` is the subject's position in the frame, or nil if
-    /// not visible. Returns a position to send, or nil if nothing changed enough.
+    /// Snap the aim to where the camera really is (if they drifted apart,
+    /// e.g. the camera ignored a command).
+    public func resync(to actual: PTZ) {
+        aim = actual
+        lastSent = actual
+        aimHistory = []
+    }
+
+    /// Where the camera was aimed `pictureDelay` seconds before `t`.
+    private func aimSeen(at t: Double, fallback: PTZ) -> (pan: Double, tilt: Double) {
+        let then = t - config.pictureDelay
+        if let past = aimHistory.last(where: { $0.t <= then }) { return (past.pan, past.tilt) }
+        if let oldest = aimHistory.first { return (oldest.pan, oldest.tilt) }
+        return (fallback.pan, fallback.tilt)
+    }
+
+    /// One frame. `target` is the subject's face position in the frame, or nil
+    /// if not visible. Returns a position to send, or nil if nothing changed
+    /// enough to send.
     public func update(at t: Double, target: FramePoint?, current: PTZ, limits: GimbalLimits) -> PTZ? {
         let dt = min(max(t - (lastTime ?? t), 0), 0.2)
         lastTime = t
@@ -67,22 +118,57 @@ public final class SmoothFollower {
         }
         guard var aim else { return nil }
         let zoom = max(current.zoomFactor, 1)
+        let tiltRange =
+            max(config.followTilt.lowerBound, limits.tilt.lowerBound)...min(config.followTilt.upperBound, limits.tilt.upperBound)
 
         var desired = (pan: 0.0, tilt: 0.0)
+        isSearching = false
         if let target {
             let a = config.positionSmoothing
             let point = filtered.map { FramePoint(x: $0.x + a * (target.x - $0.x), y: $0.y + a * (target.y - $0.y)) } ?? target
             filtered = point
             lastSeen = t
-            let ex = softened(point.x - 0.5) * config.horizontalFOV / zoom
-            let ey = -softened(point.y - 0.5) * config.verticalFOV / zoom
-            desired = (clampSpeed(config.gain * ex), clampSpeed(config.gain * ey))
+            let rawX = (point.x - config.framing.x) * config.horizontalFOV / zoom
+            let rawY = -(point.y - config.framing.y) * config.verticalFOV / zoom
+
+            // Where the subject is in the room, and how fast that is changing,
+            // judged from where the camera was when this picture was taken.
+            let seen = aimSeen(at: t, fallback: aim)
+            let world = (pan: seen.pan + rawX, tilt: seen.tilt + rawY)
+            if let previous = subjectWorld, dt > 0 {
+                let b = 0.3
+                subjectVelocity.pan += b * ((world.pan - previous.pan) / dt - subjectVelocity.pan)
+                subjectVelocity.tilt += b * ((world.tilt - previous.tilt) / dt - subjectVelocity.tilt)
+            }
+            subjectWorld = world
+            if abs(rawX) > 1 { searchDirection = rawX > 0 ? 1 : -1 }
+
+            let ex = softened(point.x - config.framing.x, config.softDeadzone) * config.horizontalFOV / zoom
+            let ey = -softened(point.y - config.framing.y, config.tiltDeadzone) * config.verticalFOV / zoom
+            desired = (
+                clampSpeed(config.gain * ex + config.predictionGain * subjectVelocity.pan),
+                clampSpeed(config.gain * config.tiltGainScale * ey
+                    + config.predictionGain * config.tiltPredictionScale * subjectVelocity.tilt)
+            )
         } else if let seen = lastSeen, t - seen < config.coastSeconds {
             // Briefly keep going the way the subject was heading, slowing down.
             let keep = 1 - (t - seen) / config.coastSeconds
             desired = (velocity.pan * keep, velocity.tilt * keep)
+            if abs(subjectVelocity.pan) > 5 { searchDirection = subjectVelocity.pan > 0 ? 1 : -1 }
+        } else if let seen = lastSeen, t - seen < config.coastSeconds + config.searchSeconds {
+            // Sweep the room: first towards where they went, back across at the
+            // ends of the range, drifting tilt back to level.
+            isSearching = true
+            filtered = nil
+            subjectWorld = nil
+            subjectVelocity = (0, 0)
+            if aim.pan >= limits.pan.upperBound - 1 { searchDirection = -1 }
+            if aim.pan <= limits.pan.lowerBound + 1 { searchDirection = 1 }
+            desired = (config.searchSpeed * searchDirection, clampSpeed(-config.gain * aim.tilt * 0.5))
         } else {
             filtered = nil
+            subjectWorld = nil
+            subjectVelocity = (0, 0)
         }
 
         let maxChange = config.maxAcceleration * dt
@@ -92,7 +178,6 @@ public final class SmoothFollower {
         aim.pan += velocity.pan * dt
         aim.tilt += velocity.tilt * dt
         aim.zoom = current.zoom
-        let tiltRange = max(config.followTilt.lowerBound, limits.tilt.lowerBound)...min(config.followTilt.upperBound, limits.tilt.upperBound)
         if aim.pan < limits.pan.lowerBound || aim.pan > limits.pan.upperBound {
             aim.pan = min(max(aim.pan, limits.pan.lowerBound), limits.pan.upperBound)
             velocity.pan = 0
@@ -102,6 +187,8 @@ public final class SmoothFollower {
             velocity.tilt = 0
         }
         self.aim = aim
+        aimHistory.append((t, aim.pan, aim.tilt))
+        aimHistory.removeAll { $0.t < t - 2 * config.pictureDelay - 0.5 }
 
         guard let sent = lastSent,
               abs(aim.pan - sent.pan) >= config.minimumStep || abs(aim.tilt - sent.tilt) >= config.minimumStep
@@ -111,8 +198,7 @@ public final class SmoothFollower {
     }
 
     /// Zero within the soft deadzone, then grows linearly from its edge.
-    private func softened(_ e: Double) -> Double {
-        let d = config.softDeadzone
+    private func softened(_ e: Double, _ d: Double) -> Double {
         return abs(e) <= d ? 0 : (e > 0 ? e - d : e + d)
     }
 

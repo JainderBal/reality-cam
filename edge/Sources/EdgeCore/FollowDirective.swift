@@ -80,6 +80,8 @@ public enum FollowState: String, Sendable, Codable {
     case lost
     /// Told not to follow anyone (hold / wide), or no face to follow.
     case idle
+    /// Lost the subject and sweeping the room to find them again.
+    case searching
 }
 
 /// Emitted whenever the directive, target or state changes.

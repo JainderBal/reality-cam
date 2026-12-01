@@ -9,7 +9,7 @@ public final class FaceDetector {
     private let request = VNDetectFaceRectanglesRequest()
     private let bodyRequest: VNDetectHumanRectanglesRequest = {
         let r = VNDetectHumanRectanglesRequest()
-        r.upperBodyOnly = true
+        r.upperBodyOnly = false  // whole body, so walking people stay detected
         return r
     }()
 

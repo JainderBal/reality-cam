@@ -23,7 +23,8 @@ public struct FollowConfig: Equatable, Sendable {
     public var gain: Double = 0.6
     /// Largest correction per update, in degrees, to keep motion smooth.
     public var maxStepDegrees: Double = 8
-    /// Flip if the hardware's axes turn out reversed (+1 or -1).
+    /// Axis directions (+1 or -1). Verified on a Pocket 3 over UVC: positive
+    /// pan turns right and positive tilt points up, so both are +1.
     public var panSign: Double = 1
     public var tiltSign: Double = 1
 

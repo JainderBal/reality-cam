@@ -28,6 +28,6 @@ import Testing
 
     @Test func simulatedGimbalClampsStart() throws {
         let gimbal = SimulatedGimbal(start: PTZ(pan: -100))
-        #expect(try gimbal.position().pan == -35)
+        #expect(try gimbal.position().pan == 0)  // Pocket 3 pan stops at 0°
     }
 }

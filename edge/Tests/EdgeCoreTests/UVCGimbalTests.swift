@@ -72,6 +72,30 @@ final class FakePocket3: USBControlTransport {
         let gimbal = try UVCGimbal(transport: fake)
         #expect(gimbal.layout == .pocket3Fallback)
         #expect(gimbal.limits == .pocket3)
+        #expect(!gimbal.limitsFromDevice)
+        #expect(gimbal.rollRange == -30...30)
+    }
+
+    @Test func reportsWhenLimitsCameFromDevice() throws {
+        #expect(try UVCGimbal(transport: FakePocket3()).limitsFromDevice)
+    }
+
+    @Test func realPocket3RangeBytesDecode() throws {
+        // Raw GET_MIN / GET_MAX bytes read from a real Pocket 3 (2026-12-01).
+        let fake = FakePocket3()
+        fake.panTiltMin = [0xD0, 0x13, 0xFE, 0xFF, 0x60, 0x0E, 0xFB, 0xFF]
+        let gimbal = try UVCGimbal(transport: fake)
+        #expect(gimbal.limits.pan.lowerBound == -35)
+        #expect(gimbal.limits.tilt.lowerBound == -90)
+    }
+
+    @Test func rollIsClampedToDeviceRange() throws {
+        let fake = FakePocket3()
+        let gimbal = try UVCGimbal(transport: fake)
+        #expect(gimbal.rollRange == -30...30)
+        #expect(try gimbal.setRoll(45) == 30)
+        #expect(try gimbal.roll() == 30)
+        #expect(try gimbal.setRoll(-99) == -30)
     }
 
     @Test func refusesCameraWithoutPanTilt() {
@@ -115,9 +139,35 @@ final class FakePocket3: USBControlTransport {
     @Test func roll() throws {
         let fake = FakePocket3()
         let gimbal = try UVCGimbal(transport: fake)
+        try gimbal.move(to: PTZ(pan: 180, tilt: 5, zoom: 100))
         try gimbal.setRoll(-12)
         #expect(try gimbal.roll() == -12)
-        #expect(fake.sets.last?.value == 0x0F00)
+    }
+
+    @Test func rollResendsPanTiltSoPanDoesNotSwing() throws {
+        // On the Pocket 3 a roll change alone swings pan to 0°; the driver
+        // must immediately re-send the pan/tilt it had before the roll.
+        let fake = FakePocket3()
+        let gimbal = try UVCGimbal(transport: fake)
+        try gimbal.move(to: PTZ(pan: 180, tilt: 5, zoom: 100))
+        let before = fake.sets.count
+        try gimbal.setRoll(10)
+        let rollSets = Array(fake.sets.dropFirst(before))
+        try #require(rollSets.map(\.value) == [0x0F00, 0x0D00])
+        #expect(rollSets[1].data == UVCCodec.encodePanTilt(pan: 180, tilt: 5))
+    }
+
+    @Test func pocket3PanFloorNarrowsReportedRange() throws {
+        let gimbal = try UVCGimbal(transport: FakePocket3(), panFloor: UVCGimbal.pocket3PanFloor)
+        #expect(gimbal.reportedLimits?.pan == -35...215)
+        #expect(gimbal.limits.pan == 0...215)
+        try gimbal.move(to: PTZ(pan: -15, tilt: 0, zoom: 100))
+        #expect(try gimbal.position().pan == 0)
+    }
+
+    @Test func panFloorOutsideRangeIsIgnored() throws {
+        let gimbal = try UVCGimbal(transport: FakePocket3(), panFloor: 500)
+        #expect(gimbal.limits.pan == -35...215)
     }
 
     @Test func rollUnsupportedThrows() throws {
@@ -186,5 +236,28 @@ final class FakePocket3: USBControlTransport {
         let time = FakeTime()
         let samples = try samplePositions(SlowGimbal(speed: 1), for: 2, every: 0.5, clock: time.clock, sleep: time.sleep)
         #expect(samples.map(\.t) == [0, 0.5, 1, 1.5, 2])
+    }
+}
+
+@Suite struct USBDeviceInfoTests {
+    // As seen on a real Pocket 3 (2026-12-01).
+    let webcam = USBDeviceInfo(vendorID: 0x2CA3, productID: 0x0023, name: "DJIPocket3")
+    let fileTransfer = USBDeviceInfo(vendorID: 0x2CA3, productID: 0x0020, name: "DJIPocket3")
+    let otherDJI = USBDeviceInfo(vendorID: 0x2CA3, productID: 0x0011, name: "DJI Mic 2")
+
+    @Test func classifiesModes() {
+        #expect(webcam.isPocket3 && !webcam.isPocket3InOtherMode)
+        #expect(!fileTransfer.isPocket3 && fileTransfer.isPocket3InOtherMode)
+        #expect(otherDJI.isDJI && !otherDJI.isPocket3InOtherMode)
+    }
+
+    @Test func missingMessageExplainsWrongMode() {
+        let message = UVCError.pocket3Missing(devices: [otherDJI, fileTransfer])
+        #expect(message.contains("not in webcam mode"))
+        #expect(message.contains("2ca3:0020"))
+    }
+
+    @Test func missingMessageWhenAbsent() {
+        #expect(UVCError.pocket3Missing(devices: [otherDJI]).contains("No USB device 2ca3:0023"))
     }
 }

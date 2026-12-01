@@ -240,7 +240,7 @@ do {
     case "home":
         let g = try openGimbal(try flags(rest, allowed: ["--vid", "--pid"]))
         try g.move(to: PTZ(pan: 0, tilt: 0, zoom: g.limits.zoom.lowerBound))
-        if g.layout.supports(.rollAbsolute) { try? g.setRoll(0) }
+        if g.layout.supports(.rollAbsolute) { _ = try? g.setRoll(0) }
         print(fmt(try waitUntilSettled(g, at: g.limits.clamp(PTZ(zoom: g.limits.zoom.lowerBound))).final))
     case "test":
         try test(try openGimbal(try flags(rest, allowed: ["--vid", "--pid"])))

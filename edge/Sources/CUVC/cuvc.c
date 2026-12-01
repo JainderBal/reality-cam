@@ -5,8 +5,19 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/usb/IOUSBLib.h>
 #include <mach/mach_error.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Set CUVC_DEBUG=1 to log every control request to stderr.
+static int debug_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("CUVC_DEBUG");
+        cached = v != NULL && v[0] != '\0' && v[0] != '0';
+    }
+    return cached;
+}
 
 struct cuvc_device {
     IOUSBDeviceInterface **interface;
@@ -146,11 +157,20 @@ int32_t cuvc_request(cuvc_device *device, uint8_t bm_request_type, uint8_t reque
         // Some systems require the device to be opened first. This is not
         // exclusive of the video stream on macOS's UVC driver.
         IOReturn open = (*device->interface)->USBDeviceOpen(device->interface);
+        if (debug_enabled()) fprintf(stderr, "cuvc: device not open; USBDeviceOpen -> 0x%08x\n", open);
         if (open == kIOReturnSuccess) {
             device->opened = 1;
             req.wLenDone = 0;
             kr = (*device->interface)->DeviceRequest(device->interface, &req);
         }
+    }
+    if (debug_enabled()) {
+        fprintf(stderr, "cuvc: type=0x%02x req=0x%02x value=0x%04x index=0x%04x len=%u ->", bm_request_type,
+                request, value, index, length);
+        // Bytes received (device-to-host) or sent (host-to-device).
+        uint32_t shown = (bm_request_type & 0x80) ? req.wLenDone : length;
+        for (uint32_t i = 0; i < shown && i < 16; i++) fprintf(stderr, " %02x", ((uint8_t *)data)[i]);
+        fprintf(stderr, " (kr=0x%08x)\n", kr);
     }
     if (transferred) *transferred = req.wLenDone;
     return kr;

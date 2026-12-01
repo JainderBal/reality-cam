@@ -8,27 +8,47 @@ public final class UVCGimbal: GimbalDriver {
 
     public let transport: USBControlTransport
     public let layout: UVCLayout
+    /// Lowest pan the Pocket 3 actually reaches. It reports -35° but stops at
+    /// 0° (measured 2026-12-01; see docs/pocket3-hardware-test.md).
+    public static let pocket3PanFloor = 0.0
+
+    /// Usable range: what the device reports, narrowed by any known quirks.
     public let limits: GimbalLimits
+    /// Range exactly as the device reported it (nil if it didn't).
+    public let reportedLimits: GimbalLimits?
+    public var limitsFromDevice: Bool { reportedLimits != nil }
     private var lastZoom: Int?
 
     /// Builds the driver: reads where the controls live from the descriptors
     /// (falling back to known Pocket 3 values) and the ranges from the device.
-    public init(transport: USBControlTransport) throws {
+    /// `panFloor` raises the lower pan limit for devices that report more
+    /// range than they can reach.
+    public init(transport: USBControlTransport, panFloor: Double? = nil) throws {
         self.transport = transport
         let parsed = (try? transport.configurationDescriptor()).flatMap(UVCDescriptorParser.parse)
         let layout = parsed ?? .pocket3Fallback
         guard layout.supports(.panTiltAbsolute) else { throw UVCError.unsupported("pan/tilt") }
         self.layout = layout
-        self.limits = Self.readLimits(transport, layout)
+        let reported = Self.readLimits(transport, layout)
+        self.reportedLimits = reported
+        var usable = reported ?? .pocket3
+        if let panFloor, panFloor > usable.pan.lowerBound, panFloor < usable.pan.upperBound {
+            usable.pan = panFloor...usable.pan.upperBound
+        }
+        self.limits = usable
     }
 
-    /// Open the Pocket 3 (or another device) over USB.
+    /// Open the Pocket 3 (or another device) over USB. Known Pocket 3 quirks
+    /// are applied when the IDs are the Pocket 3's.
     public convenience init(vendorID: UInt16 = pocket3VendorID, productID: UInt16 = pocket3ProductID) throws {
-        try self.init(transport: try IOKitUSBTransport(vendorID: vendorID, productID: productID))
+        let isPocket3 = vendorID == Self.pocket3VendorID && productID == Self.pocket3ProductID
+        try self.init(
+            transport: try IOKitUSBTransport(vendorID: vendorID, productID: productID),
+            panFloor: isPocket3 ? Self.pocket3PanFloor : nil)
     }
 
-    private static func readLimits(_ t: USBControlTransport, _ layout: UVCLayout) -> GimbalLimits {
-        let fallback = GimbalLimits.pocket3
+    /// The device's own pan/tilt (and zoom) range, or nil if it won't say.
+    private static func readLimits(_ t: USBControlTransport, _ layout: UVCLayout) -> GimbalLimits? {
         func panTilt(_ r: UVCRequest) -> (pan: Double, tilt: Double)? {
             (try? t.get(r, .panTiltAbsolute, layout: layout)).flatMap { try? UVCCodec.decodePanTilt($0) }
         }
@@ -36,13 +56,12 @@ public final class UVCGimbal: GimbalDriver {
             guard layout.supports(.zoomAbsolute) else { return nil }
             return (try? t.get(r, .zoomAbsolute, layout: layout)).flatMap { try? UVCCodec.decodeZoom($0) }
         }
-        var limits = fallback
-        if let lo = panTilt(.getMin), let hi = panTilt(.getMax), lo.pan < hi.pan, lo.tilt < hi.tilt {
-            limits.pan = lo.pan...hi.pan
-            limits.tilt = lo.tilt...hi.tilt
+        guard let lo = panTilt(.getMin), let hi = panTilt(.getMax), lo.pan < hi.pan, lo.tilt < hi.tilt else {
+            return nil
         }
-        if let lo = zoom(.getMin), let hi = zoom(.getMax), lo < hi {
-            limits.zoom = lo...hi
+        var limits = GimbalLimits(pan: lo.pan...hi.pan, tilt: lo.tilt...hi.tilt, zoom: GimbalLimits.pocket3.zoom)
+        if let zlo = zoom(.getMin), let zhi = zoom(.getMax), zlo < zhi {
+            limits.zoom = zlo...zhi
         }
         return limits
     }
@@ -68,15 +87,41 @@ public final class UVCGimbal: GimbalDriver {
         }
     }
 
-    /// Roll in whole degrees (the Pocket 3 reports ±30°).
+    /// Roll range in whole degrees, from the device (Pocket 3: ±30°).
+    public lazy var rollRange: ClosedRange<Int> = {
+        let read = { (r: UVCRequest) in
+            (try? self.transport.get(r, .rollAbsolute, layout: self.layout)).flatMap { try? UVCCodec.decodeRoll($0) }
+        }
+        if let lo = read(.getMin), let hi = read(.getMax), lo < hi { return lo...hi }
+        return -30...30
+    }()
+
+    /// Current roll in whole degrees.
     public func roll() throws -> Int {
         guard layout.supports(.rollAbsolute) else { throw UVCError.unsupported("roll") }
         return try UVCCodec.decodeRoll(try transport.get(.getCur, .rollAbsolute, layout: layout))
     }
 
-    public func setRoll(_ degrees: Int) throws {
+    /// Start rolling to `degrees` (clamped to `rollRange`). The Pocket 3 takes
+    /// about 0.25 s to get there; poll `roll()` to wait for it.
+    ///
+    /// - Warning: Avoid roll on the Pocket 3 unless you need it. Two firmware
+    ///   quirks were measured (docs/pocket3-hardware-test.md):
+    ///   1. Changing roll on its own swings pan to 0° (facing backwards) over
+    ///      about a second. Re-sending the pan/tilt it had just before the roll
+    ///      command prevents that, so this always does.
+    ///   2. Even so, after rolling back to 0° from separate short-lived
+    ///      connections, the next pan/tilt command was sometimes ignored and
+    ///      the camera went to pan/tilt 0°/0° instead. Not reproducible within
+    ///      a single connection. The tools in this repo therefore never roll.
+    @discardableResult
+    public func setRoll(_ degrees: Int) throws -> Int {
         guard layout.supports(.rollAbsolute) else { throw UVCError.unsupported("roll") }
-        try transport.setCurrent(.rollAbsolute, layout: layout, data: UVCCodec.encodeRoll(degrees))
+        let clamped = min(max(degrees, rollRange.lowerBound), rollRange.upperBound)
+        let panTilt = try transport.get(.getCur, .panTiltAbsolute, layout: layout)
+        try transport.setCurrent(.rollAbsolute, layout: layout, data: UVCCodec.encodeRoll(clamped))
+        try transport.setCurrent(.panTiltAbsolute, layout: layout, data: panTilt)
+        return clamped
     }
 }
 
@@ -123,10 +168,31 @@ public struct USBDeviceInfo: Equatable, Sendable {
     public var productID: UInt16
     public var name: String
 
+    /// The Pocket 3 in webcam (UVC) mode, where the gimbal controls exist.
     public var isPocket3: Bool {
         vendorID == UVCGimbal.pocket3VendorID && productID == UVCGimbal.pocket3ProductID
     }
     public var isDJI: Bool { vendorID == UVCGimbal.pocket3VendorID }
+
+    /// The Pocket 3 connected in another USB mode (e.g. file transfer shows as
+    /// 2ca3:0020 "DJIPocket3"), where there are no gimbal controls.
+    public var isPocket3InOtherMode: Bool {
+        isDJI && !isPocket3 && name.lowercased().replacingOccurrences(of: " ", with: "").contains("pocket3")
+    }
+}
+
+extension UVCError {
+    /// Explains a missing Pocket 3, given what is actually on the bus.
+    public static func pocket3Missing(devices: [USBDeviceInfo]) -> String {
+        if let other = devices.first(where: \.isPocket3InOtherMode) {
+            return String(
+                format: "The Pocket 3 is connected but not in webcam mode (it shows as %04x:%04x). "
+                    + "Unplug and reconnect it, then choose Webcam on the camera's screen.",
+                other.vendorID, other.productID)
+        }
+        return UVCError.deviceNotFound(vendor: UVCGimbal.pocket3VendorID, product: UVCGimbal.pocket3ProductID)
+            .description
+    }
 }
 
 public enum USBDevices {

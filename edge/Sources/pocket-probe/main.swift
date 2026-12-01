@@ -6,8 +6,7 @@ import Foundation
 //   pocket-probe list                 USB devices; marks the Pocket 3
 //   pocket-probe info                 controls, ranges and current position
 //   pocket-probe move [--pan D] [--tilt D] [--zoom Z]
-//   pocket-probe roll D
-//   pocket-probe home                 pan 0, tilt 0, zoom wide, roll 0
+//   pocket-probe home                 level: tilt 0, zoom wide (pan unchanged)
 //   pocket-probe test                 small moves on each axis, with readback + timing
 //   pocket-probe activetrack          guided check of how DJI ActiveTrack reacts
 
@@ -19,8 +18,7 @@ let usage = """
       info                         controls the camera advertises, ranges, current position
       move [--pan D] [--tilt D] [--zoom Z]
                                    move to an absolute position (degrees; zoom 100-400)
-      roll D                       set roll in degrees
-      home                         pan 0, tilt 0, widest zoom, roll 0
+      home                         level the camera: tilt 0, widest zoom (keeps pan)
       test                         move each axis a little, read back, report timing
       activetrack                  guided test: does ActiveTrack hold or fight our moves?
 
@@ -30,7 +28,13 @@ let usage = """
     Put the Pocket 3 in webcam mode and connect it over USB-C first.
     """
 
+/// A usage mistake (bad command or arguments): the usage text is shown.
 struct ProbeError: Error, CustomStringConvertible {
+    let description: String
+}
+
+/// A problem with the camera itself: only the message is shown.
+struct DeviceError: Error, CustomStringConvertible {
     let description: String
 }
 
@@ -66,7 +70,11 @@ func flags(_ args: ArraySlice<String>, allowed: Set<String>) throws -> [String: 
 func openGimbal(_ f: [String: String]) throws -> UVCGimbal {
     let vid = try f["--vid"].map(hex16) ?? UVCGimbal.pocket3VendorID
     let pid = try f["--pid"].map(hex16) ?? UVCGimbal.pocket3ProductID
-    return try UVCGimbal(vendorID: vid, productID: pid)
+    do {
+        return try UVCGimbal(vendorID: vid, productID: pid)
+    } catch UVCError.deviceNotFound where vid == UVCGimbal.pocket3VendorID && pid == UVCGimbal.pocket3ProductID {
+        throw DeviceError(description: UVCError.pocket3Missing(devices: (try? USBDevices.list()) ?? []))
+    }
 }
 
 func pause(_ prompt: String) {
@@ -81,11 +89,14 @@ func list() throws {
     let devices = try USBDevices.list()
     if devices.isEmpty { print("No USB devices found.") }
     for d in devices.sorted(by: { ($0.isPocket3 ? 0 : 1, $0.name) < ($1.isPocket3 ? 0 : 1, $1.name) }) {
-        let tag = d.isPocket3 ? "  <- Pocket 3" : d.isDJI ? "  <- DJI" : ""
+        let tag =
+            d.isPocket3 ? "  <- Pocket 3 (webcam mode)"
+            : d.isPocket3InOtherMode ? "  <- Pocket 3 (NOT webcam mode)"
+            : d.isDJI ? "  <- DJI" : ""
         print(String(format: "%04x:%04x  %@%@", d.vendorID, d.productID, d.name, tag))
     }
     if !devices.contains(where: \.isPocket3) {
-        print("\nPocket 3 not found. Connect it over USB-C and choose webcam mode on the camera.")
+        print("\n" + UVCError.pocket3Missing(devices: devices))
     }
 }
 
@@ -100,11 +111,20 @@ func info(_ g: UVCGimbal) throws {
     for control in CameraControl.allCases {
         print("  \(control.name.padding(toLength: 9, withPad: " ", startingAt: 0)) \(l.supports(control) ? "supported" : "not advertised")")
     }
-    print(String(format: "ranges: pan %.1f…%.1f°, tilt %.1f…%.1f°, zoom %d…%d",
-                 g.limits.pan.lowerBound, g.limits.pan.upperBound,
-                 g.limits.tilt.lowerBound, g.limits.tilt.upperBound,
-                 g.limits.zoom.lowerBound, g.limits.zoom.upperBound))
-    if g.limits == .pocket3 { print("        (matches the published Pocket 3 ranges, or the device didn't report its own)") }
+    func ranges(_ r: GimbalLimits) -> String {
+        String(format: "pan %.1f…%.1f°, tilt %.1f…%.1f°, zoom %d…%d",
+               r.pan.lowerBound, r.pan.upperBound, r.tilt.lowerBound, r.tilt.upperBound,
+               r.zoom.lowerBound, r.zoom.upperBound)
+    }
+    if let reported = g.reportedLimits {
+        print("reported range: \(ranges(reported))")
+        if reported != g.limits { print("usable range:   \(ranges(g.limits))  (known Pocket 3 limits applied)") }
+    } else {
+        print("usable range:   \(ranges(g.limits))  (camera didn't report; using measured Pocket 3 values)")
+    }
+    if l.supports(.rollAbsolute) {
+        print("roll range: \(g.rollRange.lowerBound)…\(g.rollRange.upperBound)° (read-only here; see UVCGimbal.setRoll)")
+    }
 
     for (name, request) in [("resolution", UVCRequest.getRes), ("default", .getDef)] {
         if let bytes = try? g.transport.get(request, .panTiltAbsolute, layout: l),
@@ -230,18 +250,17 @@ do {
         let f = try flags(rest, allowed: ["--vid", "--pid", "--pan", "--tilt", "--zoom"])
         let target = try MoveArgs(f)  // validate before touching the device
         try move(try openGimbal(f), target)
-    case "roll":
-        guard let value = rest.first, let degrees = Int(value) else {
-            throw ProbeError(description: "roll needs whole degrees, e.g. pocket-probe roll 10")
-        }
-        let g = try openGimbal(try flags(rest.dropFirst(), allowed: ["--vid", "--pid"]))
-        try g.setRoll(degrees)
-        print("roll now \(try g.roll())°")
     case "home":
+        // Level the camera: tilt 0, widest zoom. Roll is not touched (roll
+        // commands can make the Pocket 3 swing pan; see UVCGimbal.setRoll).
+        // Pan is left alone:
+        // our Pocket 3 read ~180° in normal use and which way 0° faces is
+        // unconfirmed, so homing pan could spin the camera around.
         let g = try openGimbal(try flags(rest, allowed: ["--vid", "--pid"]))
-        try g.move(to: PTZ(pan: 0, tilt: 0, zoom: g.limits.zoom.lowerBound))
-        if g.layout.supports(.rollAbsolute) { _ = try? g.setRoll(0) }
-        print(fmt(try waitUntilSettled(g, at: g.limits.clamp(PTZ(zoom: g.limits.zoom.lowerBound))).final))
+        let target = g.limits.clamp(PTZ(pan: try g.position().pan, tilt: 0, zoom: g.limits.zoom.lowerBound))
+        try g.move(to: target)
+        let settled = try waitUntilSettled(g, at: target)
+        print("\(settled.reached ? "level" : "did NOT settle"): \(fmt(settled.final))")
     case "test":
         try test(try openGimbal(try flags(rest, allowed: ["--vid", "--pid"])))
     case "activetrack":

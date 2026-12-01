@@ -65,9 +65,10 @@ full hardware checklist.
 - [x] Backend foundation: global person registry with face/voice matching
 - [x] Edge foundation: camera capture + face detection, gimbal driver interface,
       simulated gimbal, follow controller
-- [x] `pocket-probe` + `UVCGimbal`: pan/tilt/zoom/roll over USB (unit-tested;
-      awaiting hardware check)
-- [ ] Verify gimbal control + ActiveTrack behaviour on a real Pocket 3
+- [x] `pocket-probe` + `UVCGimbal`: pan/tilt/zoom over USB
+- [x] Gimbal control verified on a real Pocket 3 (see
+      [results](docs/pocket3-hardware-test.md#results))
+- [ ] ActiveTrack behaviour, field-of-view calibration, live capture on the Pocket 3
 - [ ] Recorder (segmented 4K + proxy, rolling buffer)
 - [ ] Speech-to-text, speaker ID, sound events
 - [ ] Context engine, moments, storylines

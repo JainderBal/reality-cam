@@ -29,6 +29,20 @@ public struct FollowConfig: Equatable, Sendable {
     public var tiltSign: Double = 1
 
     public init() {}
+
+    /// Settings for the real Pocket 3, tuned in a simulation using its
+    /// measured response (moves settle in ~0.2 s). Placeholder field of view
+    /// until calibrated.
+    public static var pocket3: FollowConfig {
+        var config = FollowConfig()
+        config.gain = 0.8
+        config.maxStepDegrees = 8
+        return config
+    }
+
+    /// Seconds between gimbal commands for the Pocket 3: no faster than the
+    /// head completes a move, so it doesn't chase its own lag.
+    public static let pocket3Interval = 0.2
 }
 
 /// Turns "where is the subject in the frame" into the next gimbal position.

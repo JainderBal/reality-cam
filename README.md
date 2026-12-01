@@ -40,6 +40,8 @@ swift build
 swift test
 swift run edge-agent --list-cameras
 swift run edge-agent --seconds 10    # JSON lines: faces + (simulated) gimbal moves
+swift run edge-agent --gimbal pocket3 --seconds 0   # follow on the real gimbal;
+                                     # type auto | follow 2 | hold | wide to steer
 ```
 
 The first camera run asks for camera access; grant it to your terminal app
@@ -68,7 +70,9 @@ full hardware checklist.
 - [x] `pocket-probe` + `UVCGimbal`: pan/tilt/zoom over USB
 - [x] Gimbal control verified on a real Pocket 3 (see
       [results](docs/pocket3-hardware-test.md#results))
-- [ ] ActiveTrack behaviour, field-of-view calibration, live capture on the Pocket 3
+- [x] Agent-driven following on the real Pocket 3 (`auto` / `follow <track>` /
+      `hold` / `wide`, sent by the agent on stdin)
+- [ ] Field-of-view calibration
 - [ ] Recorder (segmented 4K + proxy, rolling buffer)
 - [ ] Speech-to-text, speaker ID, sound events
 - [ ] Context engine, moments, storylines

@@ -102,5 +102,54 @@ control request.
   A full power cycle of the camera fixed it.
 - The live system will need to detect both cases and reconnect.
 
-Still to do: moves while another app streams (step 4), ActiveTrack (step 7),
-`edge-agent` capture (steps 8–9), and field-of-view calibration.
+#### Video format
+
+- The camera lists portrait (1080x1920, 720x1280) and landscape (1920x1080,
+  1280x720, 3840x2160) formats. Asking AVFoundation for "1080p" gives the
+  **portrait 1080x1920** one, with the picture letterboxed in a band across
+  the middle. A landscape format set before streaming is replaced with the
+  portrait one the moment streaming starts; **only a format set after
+  `startRunning()` sticks** (it takes a few frames to switch). `CameraSource`
+  does this.
+- The pan reading depends on how the camera is held: with the screen
+  vertical it read ≈ 0°, with the screen horizontal ≈ 180°, both facing the
+  same way. Prefer moves relative to the current reading over absolute pan
+  values.
+
+### 2026-12-01: agent-driven following
+
+`edge-agent --gimbal pocket3 --follow auto`, with `hold` sent at 12 s and
+`auto` at 18 s over stdin, person in frame moving left/right:
+
+- 25–30 fps at 1920x1080, one face detection per frame.
+- Pan and tilt moved the right way on both axes; the face stayed between
+  40% and 60% across the frame while tracking, with no wobble.
+- `hold` stopped all movement immediately (the person walked to the frame
+  edge and the camera stayed still); `auto` re-centred them in ~1.1 s
+  (pan 200° → 168°).
+
+Still to do: moves while another app streams (step 4), ActiveTrack (step 7,
+low priority: it can't be started by the agent), and field-of-view
+calibration (`FollowConfig` still uses 80°/50° placeholders; following
+works but converges a little slowly if those are off).
+
+### 2026-12-01: smooth following (`--motion smooth`, now the default)
+
+Same room, person moving their head then walking around, 30 s, gimbal
+position sampled at 10 Hz:
+
+| | Stepped (old) | Smooth (new) |
+|---|---|---|
+| Mean change in speed (jerkiness) | 100 °/s² | **29 °/s²** |
+| Median command size | 5.4° | **1.8°** |
+| Start/stop bursts | 18 in 20 s | 16 in 30 s |
+| Face distance from centre (median) | 0.09 | 0.09 |
+
+Upper-body detection kept it following while the face wasn't visible
+(10.7–11.9 s). It then lost the person for 12 s because **the gimbal hit its
+right-hand pan limit (215°)** while they were still walking right: from the
+usual forward position (~180°) the Pocket 3 can only turn 35° right. Fix by
+placement: rotate the camera ~70° to its right and aim back at the room
+(≈105° of travel each way). Still smoother-than-before but not yet as smooth
+as DJI's own ActiveTrack, which runs at the camera's full frame rate with
+speed (not position) control.

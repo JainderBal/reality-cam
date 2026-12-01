@@ -38,6 +38,28 @@ public final class PerceptionPipeline {
     public var resyncInterval = 0.5
     public var resyncDegrees = 8.0
 
+    // Room mode.
+    /// Named positions and learned seats (needed for room / goto / save).
+    public var memory: RoomMemory?
+    /// Go back to the home position after nobody has been seen for this long.
+    public var returnHomeAfter = 8.0
+    /// Someone whose framing has moved less than `settleDegrees` for
+    /// `settleSeconds` has settled (e.g. sat down); that spot is learned as a seat.
+    public var settleSeconds = 3.0
+    public var settleDegrees = 4.0
+    /// Once seated, stay seated until the framing moves more than this
+    /// (so small movements while sitting don't flicker the state).
+    public var unsettleDegrees = 8.0
+    /// Settling at the same seat again within this many seconds is the same
+    /// visit, not a new one.
+    public var seatRevisitSeconds = 120.0
+    public private(set) var atHome = false
+    private var steadySince: Double?
+    private var steadyAnchor: PTZ?
+    private var seated = false
+    private var lastSeatLearned: (pan: Double, tilt: Double, t: Double)?
+    private var pendingSearch = false
+
     public init(
         gimbal: GimbalDriver,
         follow: FollowController = FollowController(),
@@ -72,6 +94,8 @@ public final class PerceptionPipeline {
         public var gimbalMove: PTZ?
         /// Set when the mode, target or state changed this frame.
         public var status: FollowStatus?
+        /// Set when room mode learned (or reinforced) a seat this frame.
+        public var learnedSeat: Seat?
     }
 
     /// Forget motion state, e.g. after the camera was reconnected and its
@@ -82,22 +106,57 @@ public final class PerceptionPipeline {
         lastGimbalCommandAt = nil
     }
 
-    /// Change what the camera follows. `.wide` zooms out immediately.
+    /// Change what the camera follows. `.wide` zooms out and `.goto` moves
+    /// immediately; `.save` stores the current position and changes nothing else.
     public func setDirective(_ new: FollowDirective) throws {
+        if case .save(let name) = new {
+            guard let memory else { throw RoomError.noMemory }
+            try memory.setPreset(name, to: try gimbal.position())
+            return
+        }
+        if case .goto(let name) = new {
+            guard let memory else { throw RoomError.noMemory }
+            guard let position = memory.preset(name) else { throw RoomError.unknownPosition(name) }
+            try gimbal.move(to: position)
+        }
+        if case .room(let home) = new {
+            guard let memory else { throw RoomError.noMemory }
+            guard memory.preset(home) != nil else { throw RoomError.unknownPosition(home) }
+        }
+        if new == .find {
+            // Find = follow (auto) after sweeping the room for someone.
+            directive = .auto
+            followedTrackID = nil
+            lastTargetPoint = nil
+            lastTargetTime = nil
+            smooth?.reset()
+            pendingSearch = true
+            return
+        }
         directive = new
-        if new == .hold || new == .wide {
+        if !steers {
             smooth?.reset()
             lastTargetPoint = nil
         }
+        atHome = false
+        steadySince = nil
         switch new {
-        case .auto: break  // keep any current lock
+        case .auto, .room, .save, .find: break  // keep any current lock
         case .track(let id): followedTrackID = id
-        case .hold: followedTrackID = nil
+        case .hold, .goto: followedTrackID = nil
         case .wide:
             followedTrackID = nil
             var target = try gimbal.position()
             target.zoom = gimbal.limits.zoom.lowerBound
             try gimbal.move(to: target)
+        }
+    }
+
+    /// Whether the current directive moves the camera to follow people.
+    private var steers: Bool {
+        switch directive {
+        case .auto, .track, .room: true
+        case .hold, .wide, .goto, .save, .find: false
         }
     }
 
@@ -113,9 +172,30 @@ public final class PerceptionPipeline {
 
         var point: FramePoint?
         var state: FollowState
+        var group = false
         switch directive {
-        case .hold, .wide:
+        case .hold, .wide, .goto, .save, .find:
             state = .idle
+        case .room:
+            if observations.count >= 2 {
+                // Several people: frame them together (centre of all faces).
+                group = true
+                followedTrackID = nil
+                let n = Double(observations.count)
+                point = FramePoint(
+                    x: observations.map(\.box.center.x).reduce(0, +) / n,
+                    y: observations.map(\.box.center.y).reduce(0, +) / n)
+            } else if let face = observations.first(where: { $0.trackID == followedTrackID }) ?? nearestFace(observations)
+                ?? observations.first
+            {
+                followedTrackID = face.trackID
+                point = face.box.center
+            } else if let head = nearestBodyHead(bodies) {
+                point = head
+            } else {
+                followedTrackID = nil
+            }
+            state = point == nil ? .idle : (group ? .group : .tracking)
         case .track(let id):
             if let face = observations.first(where: { $0.trackID == id }) {
                 point = face.box.center
@@ -147,19 +227,71 @@ public final class PerceptionPipeline {
             lastTargetTime = t
         }
         // The smooth follower sweeps the room when the subject is lost.
-        if point == nil, directive != .hold, directive != .wide, smooth?.isSearching == true {
+        if point == nil, steers, smooth?.isSearching == true {
             state = .searching
         }
 
-        var result = FrameResult(observations: observations, gimbalMove: nil, status: nil)
+        // Room mode: return home when the room has been empty for a while,
+        // and notice when someone has settled.
+        var goHome: PTZ?
+        var learnedSeat: Seat?
+        if case .room(let home) = directive {
+            if point == nil {
+                steadySince = nil
+                seated = false
+                let emptyFor = lastTargetTime.map { t - $0 } ?? .infinity
+                if atHome {
+                    state = .watching
+                } else if emptyFor > returnHomeAfter, let position = memory?.preset(home) {
+                    goHome = position
+                    atHome = true
+                    state = .watching
+                }
+            } else {
+                atHome = false
+                let aim = try smooth?.aim ?? gimbal.position()
+                let moved = steadyAnchor.map { max(abs(aim.pan - $0.pan), abs(aim.tilt - $0.tilt)) } ?? .infinity
+                if seated, moved <= unsettleDegrees {
+                    // Still in the same seat: small movements don't count.
+                    if !group { state = .seated }
+                } else if !seated, steadySince != nil, moved <= settleDegrees {
+                    if t - steadySince! >= settleSeconds, !group {
+                        seated = true
+                        state = .seated
+                        let sameSeatRecently = lastSeatLearned.map {
+                            t - $0.t < seatRevisitSeconds
+                                && max(abs($0.pan - aim.pan), abs($0.tilt - aim.tilt)) <= (memory?.seatRadius ?? 8)
+                        } ?? false
+                        if !sameSeatRecently {
+                            learnedSeat = try memory?.learnSeat(at: aim)
+                        }
+                        lastSeatLearned = (aim.pan, aim.tilt, t)
+                    }
+                } else {
+                    seated = false
+                    steadySince = t
+                    steadyAnchor = aim
+                }
+            }
+        }
+
+        var result = FrameResult(observations: observations, gimbalMove: nil, status: nil, learnedSeat: learnedSeat)
         let status = FollowStatus(t: t, mode: directive.mode, target: directive.trackID ?? followedTrackID, state: state)
         if lastStatus.map({ ($0.mode, $0.target, $0.state) != (status.mode, status.target, status.state) }) ?? true {
             result.status = status
             lastStatus = status
         }
 
+        if let goHome {
+            smooth?.reset()
+            try gimbal.move(to: goHome)
+            result.gimbalMove = goHome
+            return result
+        }
+        if atHome { return result }  // watching the door: hold still
+
         if let smooth {
-            guard directive != .hold, directive != .wide else { return result }
+            guard steers else { return result }
             if let aim = smooth.aim, t - (lastResyncCheck ?? -.infinity) >= resyncInterval {
                 lastResyncCheck = t
                 let actual = try gimbal.position()
@@ -168,12 +300,22 @@ public final class PerceptionPipeline {
                 }
             }
             let current = try smooth.aim ?? gimbal.position()
+            if pendingSearch {
+                pendingSearch = false
+                if point == nil {
+                    // Sweep towards whichever side has more room to turn.
+                    let limits = gimbal.limits
+                    let direction = (limits.pan.upperBound - current.pan) >= (current.pan - limits.pan.lowerBound) ? 1.0 : -1.0
+                    _ = smooth.update(at: t, target: nil, current: current, limits: limits)
+                    smooth.beginSearch(at: t, direction: direction)
+                }
+            }
             if let next = smooth.update(at: t, target: point, current: current, limits: gimbal.limits) {
                 try gimbal.move(to: next)
                 result.gimbalMove = next
             }
             // Searching starts inside update(); report it on the same frame.
-            if point == nil, smooth.isSearching, state != .searching, directive != .hold, directive != .wide {
+            if point == nil, smooth.isSearching, state != .searching, steers {
                 let searching = FollowStatus(t: t, mode: directive.mode, target: status.target, state: .searching)
                 result.status = searching
                 lastStatus = searching
@@ -213,5 +355,17 @@ public final class PerceptionPipeline {
             .map { FramePoint(x: $0.x + $0.width / 2, y: $0.y + 0.1 * $0.height) }
             .filter { distance($0, last) <= reacquireDistance }
             .min { distance($0, last) < distance($1, last) }
+    }
+}
+
+public enum RoomError: Error, Equatable, CustomStringConvertible {
+    case noMemory
+    case unknownPosition(String)
+
+    public var description: String {
+        switch self {
+        case .noMemory: "no room memory file configured (needed for room / goto / save)"
+        case .unknownPosition(let name): "no saved position named \"\(name)\"; save one first with: save \(name)"
+        }
     }
 }

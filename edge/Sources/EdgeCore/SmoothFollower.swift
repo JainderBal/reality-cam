@@ -96,6 +96,15 @@ public final class SmoothFollower {
         aimHistory = []
     }
 
+    /// Start sweeping the room now, as if the subject had just been lost:
+    /// used to find someone who hasn't been seen yet.
+    public func beginSearch(at t: Double, direction: Double = 1) {
+        lastSeen = t - config.coastSeconds
+        lastTime = lastTime ?? t
+        searchDirection = direction >= 0 ? 1 : -1
+        velocity = (0, 0)
+    }
+
     /// Snap the aim to where the camera really is (if they drifted apart,
     /// e.g. the camera ignored a command).
     public func resync(to actual: PTZ) {

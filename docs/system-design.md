@@ -182,3 +182,13 @@ A thin layer over the backend API (our own endpoints, no screen control):
 - Medium-score 4K hold period.
 - Cloud model use for the context layer (assumed yes).
 - Number of cameras long-term.
+
+## Future items (not built yet)
+
+- **Shared audio across cameras:** plug the DJI Mic receiver into the main
+  server once (USB-C, it appears as a computer microphone) and record audio
+  centrally, timestamped with the same clock as video. Any camera's video
+  pairs with it by time, so switching between 2–4 cameras never means
+  reconnecting the mic. One transmitter per person gives a track per
+  person, which makes "who is speaking" nearly free.
+- **One small server per camera**, all connecting to one main server.

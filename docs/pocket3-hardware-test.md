@@ -202,3 +202,55 @@ and gimbal and carries on (at most 3 times in 10 minutes, then it reports
 `gave_up`). Health events are emitted as `{"kind":"health","problem":...}`.
 Tested live by forcing a reset mid-run (`recover` on stdin): back in 1.7 s,
 30 fps within ~4 s, still tracking the person.
+
+### 2026-12-01: following someone standing up and crouching
+
+The gentler tilt from the previous round was gentle all the time, so
+standing up took ~5 s to follow and the camera settled with the face
+halfway down the frame instead of at the framing point (it crept at ~4°/s
+inside a 6% vertical deadzone). Tilt now reacts more strongly to large
+vertical errors, the vertical deadzone is 3%, and the face position is
+smoothed less (less lag, and less overshoot in simulation).
+
+Live, 30 s of standing up and crouching low at the side:
+
+| | Before | After |
+|---|---|---|
+| Face within 10% of the framing point | 34% | **68%** |
+| Face cut off at the bottom | 10 frames | **0** |
+| Face cut off at the top | 12 frames | 9 |
+| Tilt direction reversals | 8 | 5 |
+| Time not tracking | 7.9 s | 3.8 s |
+
+Standing very close to the camera still reaches the 75° tilt cap (the
+person is nearly straight above the lens).
+
+### 2026-12-01: room mode (door watch, seats, find)
+
+Setup: camera turned to face the room's entrance; `save door` with the door
+in view (pan 213.7°, tilt 6.4°), then `room door`. Two minutes: sit, leave
+through the door, stay out, come back, sit.
+
+| Time | Behaviour |
+|---|---|
+| 0 s | watching the door, then picked the person up |
+| 12.9–22.9 s | seated (no flicker after the hysteresis fix) |
+| 88.7 s | lost as they left; swept the room for 8 s |
+| 96.7 s | returned to the door (watching) |
+| 97.3 s | picked them up as they came back in |
+
+Seats are learned when someone settles for 3 s (stays "seated" until they
+move more than 8°; returning to the same seat within 2 minutes is not a new
+visit). An earlier run without those rules flickered between seated and
+tracking every few seconds and over-counted visits.
+
+`find` sweeps the room for someone who hasn't been seen yet: it found the
+person within 2 s live.
+
+Scrambled frames: every capture start produced 1–2 scrambled frames while
+the camera switches to landscape (6 of 6 starts), then clean video.
+`FrameQuality.looksScrambled` (black top/bottom thirds, bright middle)
+skips them; if they persist the watchdog resets the camera. A camera
+temperature is not readable over USB: the only vendor extension unit (2
+selectors, 16 bytes) looks like a command mailbox, not a sensor (read-only
+scan).

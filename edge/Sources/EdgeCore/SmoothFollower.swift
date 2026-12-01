@@ -21,14 +21,20 @@ public struct SmoothFollowConfig: Equatable, Sendable {
     public var softDeadzone: Double = 0.03
     /// Tilt is gentler than pan: sitting and standing are quick, short moves
     /// that prediction overshoots, and small head bobs shouldn't move it.
-    public var tiltGainScale: Double = 0.7
+    public var tiltGainScale: Double = 0.85
+    /// ...but big vertical errors (standing up, sitting down) get a faster
+    /// response: the tilt gain ramps from `tiltGainScale` at `tiltCalmError`
+    /// (fraction of the frame) up to `tiltFastScale` at `tiltFastError`.
+    public var tiltFastScale: Double = 1.3
+    public var tiltCalmError: Double = 0.12
+    public var tiltFastError: Double = 0.25
     public var tiltPredictionScale: Double = 0.4
-    public var tiltDeadzone: Double = 0.06
+    public var tiltDeadzone: Double = 0.03
     /// Where the subject's face should sit in the frame (0…1 from the left /
     /// top). 0.38 down leaves headroom, as a camera operator would.
     public var framing = FramePoint(x: 0.5, y: 0.38)
     /// Smoothing of the subject's position between frames (0…1; 1 = none).
-    public var positionSmoothing: Double = 0.35
+    public var positionSmoothing: Double = 0.6
     /// Smallest change worth sending; the Pocket 3 ignores less than 1°.
     public var minimumStep: Double = 1.0
     /// Tilt range allowed while following (the camera itself allows ±90°).
@@ -90,6 +96,15 @@ public final class SmoothFollower {
         aimHistory = []
     }
 
+    /// Start sweeping the room now, as if the subject had just been lost:
+    /// used to find someone who hasn't been seen yet.
+    public func beginSearch(at t: Double, direction: Double = 1) {
+        lastSeen = t - config.coastSeconds
+        lastTime = lastTime ?? t
+        searchDirection = direction >= 0 ? 1 : -1
+        velocity = (0, 0)
+    }
+
     /// Snap the aim to where the camera really is (if they drifted apart,
     /// e.g. the camera ignored a command).
     public func resync(to actual: PTZ) {
@@ -147,7 +162,7 @@ public final class SmoothFollower {
             let ey = -softened(point.y - config.framing.y, config.tiltDeadzone) * config.verticalFOV / zoom
             desired = (
                 clampSpeed(config.gain * ex + config.predictionGain * subjectVelocity.pan),
-                clampSpeed(config.gain * config.tiltGainScale * ey
+                clampSpeed(config.gain * tiltScale(for: abs(point.y - config.framing.y)) * ey
                     + config.predictionGain * config.tiltPredictionScale * subjectVelocity.tilt)
             )
         } else if let seen = lastSeen, t - seen < config.coastSeconds {
@@ -195,6 +210,14 @@ public final class SmoothFollower {
         else { return nil }
         lastSent = aim
         return aim
+    }
+
+    /// Tilt gain for a vertical error (fraction of the frame): gentle for
+    /// small errors, faster for large ones.
+    func tiltScale(for error: Double) -> Double {
+        let span = max(config.tiltFastError - config.tiltCalmError, 1e-6)
+        let f = min(max((error - config.tiltCalmError) / span, 0), 1)
+        return config.tiltGainScale + f * (config.tiltFastScale - config.tiltGainScale)
     }
 
     /// Zero within the soft deadzone, then grows linearly from its edge.

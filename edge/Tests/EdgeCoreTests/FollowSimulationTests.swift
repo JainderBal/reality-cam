@@ -362,3 +362,55 @@ func walkAndPause(_ t: Double) -> Double {
         #expect(run.overshoots >= 3)
     }
 }
+
+@Suite struct TiltResponseTests {
+    /// Simulate a person standing up (face goes from tilt 0 to `faceTilt`)
+    /// with the camera's delay; return seconds until the face is within 5°
+    /// of the framing point, and how many frames had the face above the top.
+    func standUp(to faceTilt: Double, config: SmoothFollowConfig = SmoothFollowConfig()) -> (seconds: Double, cutOff: Int) {
+        let r = standUpRun(to: faceTilt, config: config)
+        return (r.seconds, r.cutOff)
+    }
+
+    func standUpRun(to faceTilt: Double, config: SmoothFollowConfig = SmoothFollowConfig()) -> (seconds: Double, cutOff: Int, overshoot: Double) {
+        let follower = SmoothFollower(config: config)
+        let gimbal = LaggyGimbal(start: PTZ(pan: 180, tilt: 0, zoom: 100), latency: 0.15)
+        var history: [(t: Double, tilt: Double)] = []
+        var reached: Double?
+        var cutOff = 0
+        var peak = 0.0
+        for i in 0..<300 {
+            let t = Double(i) / 30
+            history.append((t, gimbal.current.tilt))
+            let seenTilt = history.last { $0.t <= t - 0.1 }?.tilt ?? 0
+            let y = 0.38 - (faceTilt - seenTilt) / config.verticalFOV
+            if y < 0 { cutOff += 1 }
+            if let next = follower.update(at: t, target: y >= 0 ? FramePoint(x: 0.5, y: y) : FramePoint(x: 0.5, y: 0),
+                                          current: gimbal.current, limits: .pocket3) {
+                try? gimbal.move(to: next)
+            }
+            gimbal.step(1.0 / 30)
+            if reached == nil, abs(gimbal.current.tilt - faceTilt) < 5 { reached = t }
+            peak = faceTilt >= 0 ? max(peak, gimbal.current.tilt) : min(peak, gimbal.current.tilt)
+        }
+        return (reached ?? 99, cutOff, abs(peak) - abs(faceTilt))
+    }
+
+
+    @Test func standingUpIsFollowedQuickly() {
+        let run = standUp(to: 40)
+        #expect(run.seconds < 1.5)  // live, the gentle-only version took ~5 s
+    }
+
+    @Test func fasterThanGentleOnly() {
+        var gentle = SmoothFollowConfig()
+        gentle.tiltFastScale = gentle.tiltGainScale
+        #expect(standUp(to: 40).seconds < standUp(to: 40, config: gentle).seconds)
+    }
+
+    @Test func smallHeadMovesStayGentle() {
+        let follower = SmoothFollower()
+        #expect(follower.tiltScale(for: 0.05) == follower.config.tiltGainScale)
+        #expect(follower.tiltScale(for: 0.30) == follower.config.tiltFastScale)
+    }
+}

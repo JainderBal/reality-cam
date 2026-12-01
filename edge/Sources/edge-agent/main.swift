@@ -22,6 +22,7 @@ struct Options {
     var gimbal = "sim"
     var snapshot: String?
     var motion = "smooth"
+    var roomMemory: String?
 
     static let usage = """
         usage: edge-agent [--list-cameras] [--camera NAME] [--seconds N]
@@ -37,6 +38,12 @@ struct Options {
           --snapshot PATH  save the first frame as a JPEG (to check what the camera sees)
           --motion M       smooth (default: continuous, eased motion) or step (older
                            jump-and-stop motion, kept for comparison)
+          --room-memory P  file for saved positions and learned seats (default:
+                           ~/Library/Application Support/reality-cam/room.json)
+
+        Directives (stdin, one per line): auto | follow <track> | hold | wide |
+          save <name> | goto <name> | room <home> | recover
+        e.g. point at the door, "save door", then "room door".
         """
 
     static func parse(_ args: [String]) throws -> Options {
@@ -53,6 +60,7 @@ struct Options {
                 options.seconds = n
             case "--no-follow": options.directive = .hold
             case "--snapshot": options.snapshot = try value(for: arg, &it)
+            case "--room-memory": options.roomMemory = try value(for: arg, &it)
             case "--motion":
                 let v = try value(for: arg, &it)
                 guard ["smooth", "step"].contains(v) else { throw UsageError("--motion needs smooth or step") }
@@ -105,6 +113,15 @@ final class JSONLines: @unchecked Sendable {
     }
 }
 
+/// Room mode learned (or reinforced) a seat.
+struct SeatLine: Encodable {
+    let kind = "seat"
+    let t: Double
+    let pan: Double
+    let tilt: Double
+    let visits: Int
+}
+
 /// A problem the agent (or operator) should know about.
 struct HealthLine: Encodable {
     let kind = "health"
@@ -130,6 +147,7 @@ final class FrameProcessor: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingDirective: FollowDirective?
     private var frames = 0
+    private var scrambled = 0
     private var faces = 0
     private var lastPosition: PTZ?
     private var snapshotPath: String?
@@ -158,11 +176,12 @@ final class FrameProcessor: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Frames and faces since the last call, plus the last gimbal position.
-    func takeStats() -> (frames: Int, faces: Int, position: PTZ?) {
+    /// Good frames, scrambled frames and faces since the last call, plus the
+    /// last gimbal position.
+    func takeStats() -> (frames: Int, scrambled: Int, faces: Int, position: PTZ?) {
         lock.lock()
-        defer { frames = 0; faces = 0; lock.unlock() }
-        return (frames, faces, lastPosition)
+        defer { frames = 0; scrambled = 0; faces = 0; lock.unlock() }
+        return (frames, scrambled, faces, lastPosition)
     }
 
     func handle(_ pixels: CVPixelBuffer, _ time: CMTime) {
@@ -174,7 +193,28 @@ final class FrameProcessor: @unchecked Sendable {
             lastSize = size
             FileHandle.standardError.write(Data("edge-agent: frames are \(size)\n".utf8))
         }
-        if let path = snapshotPath, t >= 1 {  // skip the first second while exposure settles
+        lock.lock()
+        let directive = pendingDirective
+        pendingDirective = nil
+        let reset = pendingReset
+        pendingReset = false
+        lock.unlock()
+        if let directive {
+            do {
+                try pipeline.setDirective(directive)
+                FileHandle.standardError.write(Data("edge-agent: ok: \(directive)\n".utf8))
+            } catch {
+                FileHandle.standardError.write(Data("edge-agent: \(error)\n".utf8))
+            }
+        }
+        if FrameQuality.looksScrambled(pixels) {
+            // Don't detect faces in garbage; the watchdog counts these as stalled.
+            lock.lock()
+            scrambled += 1
+            lock.unlock()
+            return
+        }
+        if let path = snapshotPath, t >= 1 {  // skip the first second (exposure, format switch); never save a scrambled frame
             snapshotPath = nil
             do {
                 try FrameSnapshot.writeJPEG(pixels, to: URL(fileURLWithPath: path))
@@ -183,19 +223,14 @@ final class FrameProcessor: @unchecked Sendable {
                 FileHandle.standardError.write(Data("edge-agent: snapshot failed: \(error)\n".utf8))
             }
         }
-        lock.lock()
-        let directive = pendingDirective
-        pendingDirective = nil
-        let reset = pendingReset
-        pendingReset = false
-        lock.unlock()
+
         do {
             if reset { pipeline.resetMotion() }
-            if let directive { try pipeline.setDirective(directive) }
             let people = try detector.detectPeople(in: pixels)
             let result = try pipeline.process(people.faces, bodies: people.bodies, at: t)
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
+            if let seat = result.learnedSeat { out.emit(SeatLine(t: t, pan: seat.pan, tilt: seat.tilt, visits: seat.visits)) }
             if let move = result.gimbalMove {
                 out.emit(GimbalLine(t: t, pan: move.pan, tilt: move.tilt, zoom: move.zoom))
             }
@@ -260,6 +295,14 @@ if options.gimbal == "pocket3" {
     pipeline = PerceptionPipeline(
         gimbal: SimulatedGimbal(), directive: options.directive,
         smooth: options.motion == "smooth" ? SmoothFollower() : nil)
+}
+let memoryURL = options.roomMemory.map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("reality-cam/room.json")
+do {
+    pipeline.memory = try RoomMemory(url: memoryURL)
+} catch {
+    fail("cannot read room memory \(memoryURL.path): \(error)")
 }
 if options.directive == .wide { try? pipeline.setDirective(.wide) }
 let processor = FrameProcessor(pipeline: pipeline, out: out, snapshotPath: options.snapshot)
@@ -376,14 +419,16 @@ Thread.detachNewThread {
     while true {
         Thread.sleep(forTimeInterval: 2)
         let stats = processor.takeStats()
-        let fps = Double(stats.frames) / 2
+        let fps = Double(stats.frames) / 2  // good frames only
         let position = stats.position.map { String(format: ", gimbal pan %.1f tilt %.1f zoom %d", $0.pan, $0.tilt, $0.zoom) } ?? ""
-        log(String(format: "%.1f fps, %d face detections%@", fps, stats.faces, position))
+        let scrambledNote = stats.scrambled > 0 ? String(format: ", %d scrambled frames", stats.scrambled) : ""
+        log(String(format: "%.1f fps, %d face detections%@%@", fps, stats.faces, scrambledNote, position))
         switch watchdog.observe(fps: fps, at: Date().timeIntervalSince1970) {
         case .ok: break
         case .recover:
-            log("WARNING camera video has stalled (under 5 fps for 6 s)")
-            supervisor.recover(reason: "video_stalled")
+            let reason = stats.scrambled > 0 ? "video_scrambled" : "video_stalled"
+            log("WARNING camera video is \(stats.scrambled > 0 ? "scrambled" : "stalled") (under 5 good fps for 6 s)")
+            supervisor.recover(reason: reason)
         case .giveUp:
             log("WARNING camera video keeps stalling; giving up automatic recovery. Power-cycle the camera.")
             out.emit(HealthLine(t: Date().timeIntervalSince1970, problem: "gave_up"))

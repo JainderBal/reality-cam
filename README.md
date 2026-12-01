@@ -41,7 +41,10 @@ swift test
 swift run edge-agent --list-cameras
 swift run edge-agent --seconds 10    # JSON lines: faces + (simulated) gimbal moves
 swift run edge-agent --gimbal pocket3 --seconds 0   # follow on the real gimbal;
-                                     # type auto | follow 2 | hold | wide to steer
+                                     # type auto | find | follow 2 | hold | wide to steer
+# Room mode: aim at the entrance, then
+#   save door      (remember this position)
+#   room door      (watch the door, follow whoever comes in, learn seats)
 ```
 
 The first camera run asks for camera access; grant it to your terminal app
@@ -76,7 +79,9 @@ full hardware checklist.
 - [x] Room tracking: follows people walking around, standing up, and finds
       them again after they leave frame
 - [x] Recovers a stalled camera automatically (software unplug/replug)
-- [ ] Room-aware framing: door watch, seats, 24/7 operation
+- [x] Room-aware framing: door watch, follow, seated, groups, learned seats,
+      saved positions (`save` / `goto` / `room` / `find`)
+- [ ] 24/7 soak test (how long the Pocket 3 runs; stalls and recoveries)
 - [ ] Field-of-view calibration
 - [ ] Recorder (segmented 4K + proxy, rolling buffer)
 - [ ] Speech-to-text, speaker ID, sound events

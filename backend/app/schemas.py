@@ -113,6 +113,7 @@ class RecordingCreate(BaseModel):
     title: str | None = Field(default=None, max_length=300)
     device: str | None = Field(default=None, max_length=200)
     started_at: AwareDatetime
+    media_dir: str | None = Field(default=None, max_length=1000)
 
 
 class RecordingEnd(BaseModel):
@@ -128,6 +129,7 @@ class RecordingOut(BaseModel):
     device: str | None
     started_at: datetime
     ended_at: datetime | None
+    media_dir: str | None
 
 
 class SightingIn(BaseModel):
@@ -150,3 +152,77 @@ class SightingOut(BaseModel):
 class FaceOut(BaseModel):
     sample_id: uuid.UUID
     url: str
+
+
+# --- context: observations, moments, storylines -------------------------------
+
+
+class ObservationIn(BaseModel):
+    kind: str = Field(min_length=1, max_length=40)
+    t: float = Field(ge=0)
+    duration: float = Field(default=0, ge=0)
+    person_id: uuid.UUID | None = None
+    text: str | None = None
+    data: dict = Field(default_factory=dict)
+
+
+class ObservationsIn(BaseModel):
+    observations: list[ObservationIn] = Field(max_length=1000)
+
+
+class ObservationsAccepted(BaseModel):
+    accepted: int
+
+
+class ProcessOut(BaseModel):
+    opened: int
+    closed: int
+    labelled: int
+
+
+class MomentPersonOut(BaseModel):
+    person_id: uuid.UUID
+    code: str
+    name: str | None
+    spoke_seconds: float
+
+
+class TranscriptLine(BaseModel):
+    t: float
+    duration: float
+    speaker_id: uuid.UUID | None
+    speaker: str | None
+    text: str
+
+
+class StorylineRef(BaseModel):
+    id: uuid.UUID
+    title: str
+
+
+class MomentOut(BaseModel):
+    id: uuid.UUID
+    recording_id: uuid.UUID
+    start_t: float
+    end_t: float
+    status: str
+    title: str
+    summary: str
+    labels: list[str]
+    score: float
+    labelled_by: str | None
+    people: list[MomentPersonOut]
+    storylines: list[StorylineRef]
+    clip_url: str
+    transcript: list[TranscriptLine] | None = None
+
+
+class StorylineOut(BaseModel):
+    id: uuid.UUID
+    title: str
+    summary: str
+    status: str
+    updated_at: datetime
+    people: list[MomentPersonOut]
+    moment_count: int
+    moments: list[MomentOut] | None = None

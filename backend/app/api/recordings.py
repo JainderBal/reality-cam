@@ -1,11 +1,12 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.context import FactoryDep, LabellerDep, SettingsDep, run_engine
 from app.db import get_session
 from app.models import Recording, Show
 from app.schemas import RecordingCreate, RecordingEnd, RecordingOut, ShowCreate, ShowOut
@@ -51,7 +52,15 @@ def list_recordings(session: SessionDep, show_id: uuid.UUID | None = None) -> li
 
 
 @router.post("/recordings/{recording_id}/end", response_model=RecordingOut)
-def end_recording(recording_id: uuid.UUID, body: RecordingEnd, session: SessionDep) -> Recording:
+def end_recording(
+    recording_id: uuid.UUID,
+    body: RecordingEnd,
+    session: SessionDep,
+    background: BackgroundTasks,
+    factory: FactoryDep,
+    labeller: LabellerDep,
+    settings: SettingsDep,
+) -> Recording:
     recording = session.get(Recording, recording_id)
     if recording is None:
         raise HTTPException(404, f"recording {recording_id} not found")
@@ -61,4 +70,6 @@ def end_recording(recording_id: uuid.UUID, body: RecordingEnd, session: SessionD
         raise HTTPException(422, "ended_at is before started_at")
     recording.ended_at = body.ended_at
     session.commit()
+    # Close and label the last moment, and cut its clip.
+    background.add_task(run_engine, factory, recording_id, labeller, settings, final=True)
     return recording

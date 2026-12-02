@@ -25,6 +25,8 @@ struct Options {
     var roomMemory: String?
     var record: String?
     var backend: String?
+    var speech = false
+    var mic: String?
     var keepMinutes: Double = 5
 
     static let usage = """
@@ -43,6 +45,9 @@ struct Options {
                            jump-and-stop motion, kept for comparison)
           --backend URL    recognise people via the backend (e.g. http://127.0.0.1:8000);
                            new faces become unnamed people to name at URL/review
+          --speech         transcribe speech on-device (Apple Speech) and attribute it
+                           to the person on screen when exactly one is visible
+          --mic NAME       microphone whose name contains NAME (default: Pocket 3)
           --record DIR     record 10-second MP4 pieces into DIR (rolling buffer)
           --keep-minutes N keep the last N minutes of pieces (default 5; 0 = keep all)
           --room-memory P  file for saved positions and learned seats (default:
@@ -69,6 +74,8 @@ struct Options {
             case "--snapshot": options.snapshot = try value(for: arg, &it)
             case "--room-memory": options.roomMemory = try value(for: arg, &it)
             case "--record": options.record = try value(for: arg, &it)
+            case "--speech": options.speech = true
+            case "--mic": options.mic = try value(for: arg, &it)
             case "--backend":
                 let v = try value(for: arg, &it)
                 guard let url = URL(string: v), url.scheme?.hasPrefix("http") == true else { throw UsageError("--backend needs an http(s) URL") }
@@ -169,7 +176,8 @@ final class FrameProcessor: @unchecked Sendable {
     private let detector = FaceDetector()
     private let pipeline: PerceptionPipeline
     private let out: JSONLines
-    private var startTime: CMTime?
+    let clock = SessionClock()
+    private var attribution = SpeakerAttribution()
     private let lock = NSLock()
     private var pendingDirective: FollowDirective?
     private var frames = 0
@@ -215,6 +223,16 @@ final class FrameProcessor: @unchecked Sendable {
         return (frames, scrambled, faces, lastPosition)
     }
 
+    /// Who spoke during this time, and how that was decided (see SpeakerAttribution).
+    func speaker(from start: Double, to end: Double) -> (speaker: String?, basis: SpeakerAttribution.Basis?) {
+        lock.withLock { attribution.attribute(from: start, to: end) }
+    }
+
+    /// Measure mouths (for crediting speech); only needed with --speech.
+    var watchMouths = false
+    private let mouthDebug = ProcessInfo.processInfo.environment["RC_MOUTH_DEBUG"] == "1"
+    private var mouthDebugLast = 0.0
+
     /// Fingerprint a few faces and ask the backend who they are (async).
     private func identify(_ observations: [FaceObservation], _ faces: [FaceDetection], _ pixels: CVPixelBuffer, _ t: Double) {
         guard let sightings else { return }
@@ -254,9 +272,7 @@ final class FrameProcessor: @unchecked Sendable {
     }
 
     func handle(_ pixels: CVPixelBuffer, _ time: CMTime) {
-        let start = startTime ?? time
-        startTime = start
-        let t = CMTimeGetSeconds(CMTimeSubtract(time, start))
+        let t = clock.seconds(time)
         let size = "\(CVPixelBufferGetWidth(pixels))x\(CVPixelBufferGetHeight(pixels))"
         if size != lastSize {
             lastSize = size
@@ -307,6 +323,21 @@ final class FrameProcessor: @unchecked Sendable {
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
             identify(result.observations, people.faces, pixels, t)
+            if watchMouths {
+                // Who is on screen now and how open their mouths are, for
+                // crediting speech to them.
+                let known: [(name: String, box: NormRect)] = lock.withLock {
+                    result.observations.compactMap { o in identities[o.trackID].map { ($0.name ?? $0.code, o.box) } }
+                }
+                let mouths = detector.mouthOpenness(of: known.map(\.box), in: pixels)
+                let seen = zip(known, mouths).map { SpeakerAttribution.Seen($0.0.name, mouth: $0.1) }
+                lock.withLock { attribution.record(seen, at: t) }
+                if mouthDebug, t - mouthDebugLast >= 0.2 {
+                    mouthDebugLast = t
+                    let text = seen.map { "\($0.name)=\($0.mouth.map { String(format: "%.3f", $0) } ?? "-")" }
+                    FileHandle.standardError.write(Data("edge-agent: mouth \(String(format: "%.1f", t)) \(text.joined(separator: " "))\n".utf8))
+                }
+            }
             if let seat = result.learnedSeat { out.emit(SeatLine(t: t, pan: seat.pan, tilt: seat.tilt, visits: seat.visits)) }
             if let move = result.gimbalMove {
                 out.emit(GimbalLine(t: t, pan: move.pan, tilt: move.tilt, zoom: move.zoom))
@@ -478,6 +509,23 @@ do {
     fail("\(error)")
 }
 
+var transcriber: LiveTranscriber?
+if options.speech {
+    guard await LiveTranscriber.requestAccess() else { fail(SpeechError.notAuthorized.description) }
+    do {
+        transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock) { utterance in
+            var u = utterance
+            (u.speaker, u.speakerBasis) = processor.speaker(from: u.t, to: u.t + u.duration)
+            out.emit(u)
+        }
+    } catch {
+        fail("\(error)")
+    }
+    transcriber!.log = { log($0) }
+    processor.watchMouths = true
+    log("transcribing from \(transcriber!.microphoneName) (on-device)")
+}
+
 let gimbalName = options.gimbal == "pocket3" ? "Pocket 3 gimbal over USB" : "simulated gimbal"
 log("using \(camera.name) (requested \(supervisor.dimensions)), \(gimbalName), follow: \(options.directive.mode), motion: \(options.motion)")
 
@@ -525,9 +573,12 @@ Thread.detachNewThread {
 }
 
 supervisor.start()
+transcriber?.start()
 if options.seconds > 0 {
     try await Task.sleep(for: .seconds(options.seconds))
     supervisor.stop()
+    transcriber?.stop()
+    try await Task.sleep(for: .seconds(1.5))  // let the last utterance finish
     try? processor.recorder?.finish()
 } else {
     while true { try await Task.sleep(for: .seconds(3600)) }

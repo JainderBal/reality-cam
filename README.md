@@ -45,6 +45,9 @@ swift run edge-agent --gimbal pocket3 --seconds 0   # follow on the real gimbal;
 # Room mode: aim at the entrance, then
 #   save door      (remember this position)
 #   room door      (watch the door, follow whoever comes in, learn seats)
+swift run edge-agent --speech --backend http://127.0.0.1:8000
+                                     # + live transcript: one "speech" line per sentence,
+                                     # with word timings and who said it
 ```
 
 The first camera run asks for camera access; grant it to your terminal app
@@ -87,7 +90,10 @@ full hardware checklist.
 - [ ] Field-of-view calibration
 - [x] Recorder: 10-second MP4 pieces, rolling buffer, index (`--record DIR`)
 - [ ] Low-res proxy copy
-- [ ] Speech-to-text, speaker ID, sound events
+- [x] Speech: on-device transcript (Apple Speech, Pocket 3 microphone), one
+      line per sentence with word timings, credited to whoever's lips were
+      moving, or to the only person on screen (`--speech`)
+- [ ] Voice-based speaker ID, sound events, audio in recorded clips
 - [ ] Context engine, moments, storylines
 - [ ] Retention manager
 - [ ] MCP server, review app, editor export

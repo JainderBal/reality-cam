@@ -66,6 +66,23 @@ separate service so it can move to a server later.
 - **Perception:** Vision face detection + tracking, face embeddings, streaming
   speech-to-text, voice activity / speaker, sound events (scream, laughter,
   crying), loudness. Emits timestamped observations.
+- **Speech (built):** Apple Speech, on-device only, from the Pocket 3's
+  microphone. A sentence ends when the recognised words stop changing for
+  ~1 s. (Splitting on loudness doesn't work here: the Pocket 3's background
+  hum is almost as loud as quiet speech, and gimbal motors add more.) Only one
+  recognition can run at a time, so audio that arrives while the last
+  sentence is finishing is held and replayed into the next one. Audio and
+  video share one session clock.
+- **Who said it (built):** Vision lip landmarks give each identified face's
+  mouth openness every frame. A sentence goes to the person whose mouth
+  moved clearly more than anyone else's (`speakerBasis: "mouth"`). If, through
+  a sentence of 1.5 s or more, everyone on screen kept their lips almost
+  perfectly still, the speaker is off camera and nobody is credited
+  (`"off-screen"`). Otherwise it falls back to whoever was alone on screen
+  (`"alone"`). Measured on the Pocket 3 at ~2 m: talking moves the lips by
+  0.008-0.05 of face height (standard deviation), quiet by 0.0015-0.005;
+  a single quick word often barely shows, so it never counts as off-screen.
+  Voice-based speaker ID (for people off camera) is still to come.
 - **Gimbal loop:** one `GimbalDriver` interface, implemented by `UVCGimbal`
   (real Pocket 3) and `SimulatedGimbal` (development), and possibly later an
   ActiveTrack-assisted mode. Two speeds:

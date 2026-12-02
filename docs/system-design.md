@@ -187,6 +187,19 @@ A thin layer over the backend API (our own endpoints, no screen control):
 - Camera: `follow_person`, `frame_wide`, `frame_group`, `mark_moment`
   (backend → WebSocket → edge agent → USB)
 
+**As built (demo):** `backend/app/mcp_server.py` (MCP Python SDK 2.x,
+stdio), a thin layer over the HTTP API. Tools: `search_moments`,
+`get_moment`, `list_storylines`, `get_storyline`, `list_people`,
+`rename_person`, `merge_people`, `update_moment` (also moves a moment to a
+storyline), `update_storyline`, `merge_storylines`, `live_cameras`,
+`follow_person`, `camera` (auto / find / hold / wide / goto / save / room).
+Search is Postgres full text over each moment's title, summary, labels,
+transcript and names. Camera commands are queued per recording and polled
+by the edge agent every second instead of a WebSocket; "follow person"
+follows whichever face track is identified as them. A corrected moment is
+not re-labelled. Not yet: `split_person`, retention tools, meaning-based
+(embedding) search, and confirmation that a camera command took effect.
+
 ## Build order (one PR each)
 
 1. Repo setup + design

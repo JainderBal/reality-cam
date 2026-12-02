@@ -53,6 +53,25 @@ swift run edge-agent --speech --record ../data/rec --keep-minutes 0 --backend ht
                                      # /recordings/{id}/moments, /storylines, /moments/{id}/clip
 ```
 
+Search: `GET /search/moments?q=...` (words, "phrases", -exclusions) with
+filters by person, label, storyline, score and date. Corrections:
+`PATCH /moments/{id}`, `PATCH /storylines/{id}`, `POST /storylines/{id}/merge`.
+Camera from the backend: `POST /recordings/{id}/commands` (the edge agent
+polls them; `GET /recordings/live` lists running cameras).
+
+### MCP server (for Claude and other agents)
+
+```bash
+cd backend && python -m app.mcp_server     # stdio; backend at RC_BACKEND_URL
+```
+
+`.mcp.json` registers it for Claude Code in this repo. Tools:
+`search_moments`, `get_moment`, `list_storylines`, `get_storyline`,
+`list_people`, `rename_person`, `merge_people`, `update_moment`,
+`update_storyline`, `merge_storylines`, `live_cameras`, `follow_person`,
+`camera`. For example: "what has Jainder been talking about?" or "follow
+Jainder".
+
 Moments are labelled by Claude through the Claude Code CLI (`claude -p`,
 your Claude subscription; run `claude auth login` once if it says the login
 expired), or through the API if `RC_ANTHROPIC_API_KEY` is set, otherwise by
@@ -106,4 +125,6 @@ full hardware checklist.
       storylines across clips, recordings and days, clips cut with sound
 - [ ] Voice-based speaker ID, sound events
 - [ ] Retention manager
-- [ ] MCP server, review app, editor export
+- [x] Search (full text + filters) and corrections for moments, storylines
+- [x] MCP server: search, read, fix, and steer the live camera
+- [ ] Review app, editor export

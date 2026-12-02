@@ -251,7 +251,7 @@ def process_recording(
             moment.labelled_until is None
             or moment.end_t - moment.labelled_until >= settings.relabel_seconds
         )
-        if closed_now or stale:
+        if (closed_now or stale) and not moment.edited:  # keep a person's corrections
             _label(session, moment, labeller)
             result.labelled += 1
     session.commit()
@@ -377,6 +377,18 @@ def _context(session: Session, moment: Moment) -> MomentContext:
     )
 
 
+def _search_text(moment: Moment, context: MomentContext) -> str:
+    """Everything a search should find this moment by."""
+    parts = [moment.title, moment.summary, " ".join(moment.labels), " ".join(context.people)]
+    parts += [f"{line.speaker or ''} {line.text}" for line in context.lines]
+    return "\n".join(p for p in parts if p)
+
+
+def search_text_for(session: Session, moment: Moment) -> str:
+    """Rebuild a moment's search text (after a correction)."""
+    return _search_text(moment, _context(session, moment))
+
+
 def _label(session: Session, moment: Moment, labeller: Labeller) -> None:
     context = _context(session, moment)
     labels = labeller.label(context)
@@ -386,6 +398,7 @@ def _label(session: Session, moment: Moment, labeller: Labeller) -> None:
     moment.score = max(0.0, min(1.0, labels.score))
     moment.labelled_by = labels.labelled_by or labeller.name
     moment.labelled_until = moment.end_t
+    moment.search_text = _search_text(moment, context)
 
     choice = labels.storyline
     if choice is None:

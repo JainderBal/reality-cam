@@ -48,7 +48,14 @@ public final class ContextClient: @unchecked Sendable {
     /// Keep at most this many unsent observations.
     public var maxPending = 5000
     public var log: @Sendable (String) -> Void = { _ in }
+    /// Camera commands sent to this recording through the backend (e.g. by an
+    /// agent over MCP), checked every `commandSeconds`.
+    public var onCommand: (@Sendable (String) -> Void)?
+    public var commandSeconds = 1.0
     public private(set) var recordingID: String?
+    private var lastCommandID = 0
+    private var polling = false
+    private var commandTimer: DispatchSourceTimer?
     private let session: URLSession
     private let lock = NSLock()
     private var pending: [ContextObservation] = []
@@ -84,6 +91,42 @@ public final class ContextClient: @unchecked Sendable {
         }
         timer.resume()
         self.timer = timer
+        let commandTimer = DispatchSource.makeTimerSource(queue: queue)
+        commandTimer.schedule(deadline: .now() + commandSeconds, repeating: commandSeconds)
+        commandTimer.setEventHandler { [weak self] in
+            guard let self else { return }
+            Task { await self.pollCommands() }
+        }
+        commandTimer.resume()
+        self.commandTimer = commandTimer
+    }
+
+    struct Command: Decodable {
+        let id: Int
+        let command: String
+    }
+
+    private func pollCommands() async {
+        guard let id = recordingID, let onCommand else { return }
+        let after: Int? = lock.withLock {
+            guard !polling else { return nil }
+            polling = true
+            return lastCommandID
+        }
+        guard let after else { return }
+        defer { lock.withLock { polling = false } }
+        var request = URLRequest(url: baseURL.appendingPathComponent("recordings/\(id)/commands"))
+        request.url = URL(string: request.url!.absoluteString + "?after=\(after)")
+        request.timeoutInterval = 5
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let commands = try? JSONDecoder().decode([Command].self, from: data)
+        else { return }
+        for command in commands {
+            lock.withLock { lastCommandID = max(lastCommandID, command.id) }
+            log("command from backend: \(command.command)")
+            onCommand(command.command)
+        }
     }
 
     public func send(_ observation: ContextObservation) {
@@ -97,6 +140,7 @@ public final class ContextClient: @unchecked Sendable {
     /// moment and cuts its clip).
     public func end() async {
         timer?.cancel()
+        commandTimer?.cancel()
         for _ in 0..<20 {
             let busy = lock.withLock { sending }
             if !busy { break }

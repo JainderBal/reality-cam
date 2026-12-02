@@ -180,6 +180,9 @@ class Recording(Base):
     # Where the edge agent writes this recording's video pieces (index.json +
     # segment-*.mp4); time 0 in observations is the start of these pieces.
     media_dir: Mapped[str | None] = mapped_column(String(1000))
+    # Last time the edge agent was heard from (observations, command polls);
+    # a recording is live if it hasn't ended and this is recent.
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _now_column()
 
 
@@ -207,7 +210,14 @@ class MomentStatus(enum.StrEnum):
 
 class Moment(Base):
     __tablename__ = "moments"
-    __table_args__ = (Index("ix_moments_recording_start", "recording_id", "start_t"),)
+    __table_args__ = (
+        Index("ix_moments_recording_start", "recording_id", "start_t"),
+        Index(
+            "ix_moments_search",
+            func.to_tsvector(text("'english'"), text("search_text")),
+            postgresql_using="gin",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     recording_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("recordings.id", ondelete="CASCADE"))
@@ -221,6 +231,11 @@ class Moment(Base):
     labels: Mapped[list[str]] = mapped_column(JSONB, default=list)
     # 0 (nothing happened) .. 1 (must keep).
     score: Mapped[float] = mapped_column(Float, default=0)
+    # Everything searchable about it (title, summary, labels, transcript,
+    # people), rebuilt whenever it is labelled; full-text indexed.
+    search_text: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Changed by a person (or an agent on their behalf): labels are kept.
+    edited: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # Who labelled it ("rules" or a model name) and up to which time.
     labelled_by: Mapped[str | None] = mapped_column(String(100))
     labelled_until: Mapped[float | None] = mapped_column(Float)
@@ -285,3 +300,18 @@ class MomentStoryline(Base):
     storyline_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("storylines.id", ondelete="CASCADE"), primary_key=True, index=True
     )
+
+
+class CameraCommand(Base):
+    """A directive for a live recording's camera (follow, wide, ...), picked
+    up by its edge agent."""
+
+    __tablename__ = "camera_commands"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("recordings.id", ondelete="CASCADE"), index=True
+    )
+    command: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = _now_column()
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

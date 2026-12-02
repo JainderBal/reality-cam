@@ -223,10 +223,20 @@ final class FrameProcessor: @unchecked Sendable {
         return (frames, scrambled, faces, lastPosition)
     }
 
-    /// Who spoke during this time, and how that was decided (see SpeakerAttribution).
-    func speaker(from start: Double, to end: Double) -> (speaker: String?, basis: SpeakerAttribution.Basis?) {
-        lock.withLock { attribution.attribute(from: start, to: end) }
+    /// Who spoke during this time (person ID and display name), and how that
+    /// was decided (see SpeakerAttribution).
+    func speaker(from start: Double, to end: Double) -> (id: String?, name: String?, basis: SpeakerAttribution.Basis?) {
+        lock.withLock {
+            let (id, basis) = attribution.attribute(from: start, to: end)
+            return (id, id.flatMap { names[$0] }, basis)
+        }
     }
+
+    /// Display names (name or code) by person ID.
+    private var names: [String: String] = [:]
+    /// Streams what is seen to the backend's context engine.
+    var context: ContextClient?
+    private var lastPresence = -1.0
 
     /// Measure mouths (for crediting speech); only needed with --speech.
     var watchMouths = false
@@ -323,18 +333,27 @@ final class FrameProcessor: @unchecked Sendable {
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
             identify(result.observations, people.faces, pixels, t)
-            if watchMouths {
-                // Who is on screen now and how open their mouths are, for
-                // crediting speech to them.
-                let known: [(name: String, box: NormRect)] = lock.withLock {
-                    result.observations.compactMap { o in identities[o.trackID].map { ($0.name ?? $0.code, o.box) } }
+            // Who is identified on screen now (person ID, display name, box).
+            let known: [(id: String, name: String, box: NormRect)] = lock.withLock {
+                result.observations.compactMap { o in
+                    identities[o.trackID].map { ($0.personID, $0.name ?? $0.code, o.box) }
                 }
+            }
+            if let context, t - lastPresence >= 2 {
+                lastPresence = t
+                context.send(.presence(known.map(\.id), at: t))
+            }
+            if watchMouths {
+                // How open their mouths are, for crediting speech to them.
                 let mouths = detector.mouthOpenness(of: known.map(\.box), in: pixels)
-                let seen = zip(known, mouths).map { SpeakerAttribution.Seen($0.0.name, mouth: $0.1) }
-                lock.withLock { attribution.record(seen, at: t) }
+                let seen = zip(known, mouths).map { SpeakerAttribution.Seen($0.0.id, mouth: $0.1) }
+                lock.withLock {
+                    for k in known { names[k.id] = k.name }
+                    attribution.record(seen, at: t)
+                }
                 if mouthDebug, t - mouthDebugLast >= 0.2 {
                     mouthDebugLast = t
-                    let text = seen.map { "\($0.name)=\($0.mouth.map { String(format: "%.3f", $0) } ?? "-")" }
+                    let text = zip(known, seen).map { "\($0.0.name)=\($0.1.mouth.map { String(format: "%.3f", $0) } ?? "-")" }
                     FileHandle.standardError.write(Data("edge-agent: mouth \(String(format: "%.1f", t)) \(text.joined(separator: " "))\n".utf8))
                 }
             }
@@ -513,10 +532,22 @@ var transcriber: LiveTranscriber?
 if options.speech {
     guard await LiveTranscriber.requestAccess() else { fail(SpeechError.notAuthorized.description) }
     do {
-        transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock) { utterance in
+        // Record the microphone into the video pieces too, so clips have sound.
+        let recorder = processor.recorder
+        recorder?.recordsAudio = true
+        let clock = processor.clock
+        var recordAudio: LiveTranscriber.AudioHandler?
+        if let recorder {
+            recordAudio = { @Sendable (sample: CMSampleBuffer) in
+                recorder.appendAudio(sample, at: clock.seconds(CMSampleBufferGetPresentationTimeStamp(sample)))
+            }
+        }
+        transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock, onAudio: recordAudio) { utterance in
             var u = utterance
-            (u.speaker, u.speakerBasis) = processor.speaker(from: u.t, to: u.t + u.duration)
+            let who = processor.speaker(from: u.t, to: u.t + u.duration)
+            (u.speakerID, u.speaker, u.speakerBasis) = (who.id, who.name, who.basis)
             out.emit(u)
+            processor.context?.send(.speech(u, personID: who.id))
         }
     } catch {
         fail("\(error)")
@@ -572,14 +603,53 @@ Thread.detachNewThread {
     }
 }
 
+// Register this session with the backend's context engine (moments,
+// storylines, clips).
+if let backend = options.backend.flatMap(URL.init(string:)) {
+    let context = ContextClient(baseURL: backend)
+    context.log = { log($0) }
+    let media = options.record.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+    let title = "Session " + ISO8601DateFormatter().string(from: Date())
+    do {
+        try await context.start(title: title, device: camera.name, mediaDirectory: media)
+        processor.context = context
+        log("backend recording \(context.recordingID ?? "?")\(media == nil ? " (no video: add --record DIR for clips)" : "")")
+    } catch {
+        log("backend: could not start a recording, continuing without context: \(error.localizedDescription)")
+    }
+}
+
+/// Stop cleanly: finish the last sentence and video piece, then tell the
+/// backend the recording ended (closes the last moment, cuts its clip).
+let liveTranscriber = transcriber
+@Sendable func shutdown() async {
+    supervisor.stop()
+    liveTranscriber?.stop()
+    try? await Task.sleep(for: .seconds(1.5))  // let the last utterance finish
+    try? processor.recorder?.finish()
+    await processor.context?.end()
+}
+
+// Ctrl-C / kill: shut down cleanly instead of dying mid-piece.
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+let stopSignals = [SIGINT, SIGTERM].map { DispatchSource.makeSignalSource(signal: $0, queue: .global()) }
+for source in stopSignals {
+    source.setEventHandler {
+        log("stopping…")
+        Task {
+            await shutdown()
+            exit(0)
+        }
+    }
+    source.resume()
+}
+
 supervisor.start()
 transcriber?.start()
 if options.seconds > 0 {
     try await Task.sleep(for: .seconds(options.seconds))
-    supervisor.stop()
-    transcriber?.stop()
-    try await Task.sleep(for: .seconds(1.5))  // let the last utterance finish
-    try? processor.recorder?.finish()
+    await shutdown()
 } else {
     while true { try await Task.sleep(for: .seconds(3600)) }
 }

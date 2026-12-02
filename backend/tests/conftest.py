@@ -17,7 +17,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.context import get_labeller, get_session_factory
 from app.config import Settings, get_settings
+from app.context import RuleLabeller
 from app.db import get_session
 from app.main import app
 
@@ -66,6 +68,7 @@ def session_factory(engine: Engine) -> Iterator[sessionmaker[Session]]:
         conn.execute(
             text(
                 "TRUNCATE embeddings, reference_samples, recognition_profiles, people, "
+                "moment_storylines, moment_people, moments, storylines, observations, "
                 "recordings, shows RESTART IDENTITY CASCADE"
             )
         )
@@ -91,6 +94,8 @@ def client(session_factory: sessionmaker[Session], settings: Settings) -> Iterat
 
     app.dependency_overrides[get_session] = _session
     app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_labeller] = lambda: RuleLabeller()
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()

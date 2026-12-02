@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +27,30 @@ class Settings(BaseSettings):
     # fewer than `max_samples_per_person` samples for that model.
     learn_min_distance: float = 0.05
     max_samples_per_person: int = 30
+
+    # Context engine: a moment is sentences no more than this far apart, and
+    # closes after this much quiet; an open moment is re-labelled after this
+    # much new speech.
+    moment_gap_seconds: float = 20.0
+    relabel_seconds: float = 20.0
+    # Clips include this much before and after the moment.
+    clip_pad_seconds: float = 2.0
+    # Who labels moments: "auto" = the Anthropic API if a key is set, else the
+    # Claude Code CLI (your Claude subscription) if installed, else rules;
+    # or force "api", "cli" or "rules".
+    labeller: str = "auto"
+    anthropic_api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("RC_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
+    )
+    context_model: str = "claude-opus-5-5"
+    context_effort: str = "low"
+    claude_cli: str = "claude"
+    # Long-lived login for the CLI (from `claude setup-token`); without it
+    # the CLI uses whatever it is signed in with.
+    claude_code_oauth_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("CLAUDE_CODE_OAUTH_TOKEN", "RC_CLAUDE_CODE_OAUTH_TOKEN"),
+    )
 
 
 @lru_cache

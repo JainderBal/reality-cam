@@ -105,6 +105,18 @@ memory, the story-state slice for the people present, and a few retrieved
 related past moments. It gets back: summary, labels, score, storyline links
 (continue / new), story-state updates, and optional camera hints.
 
+**As built (demo):** the edge agent posts observations (sentences with the
+speaker's person ID, who is on screen every 2 s) to
+`/recordings/{id}/observations`. A moment is sentences less than 20 s apart;
+an open moment is re-labelled every 20 s of new speech and closes after 20 s
+of quiet or when the recording ends, and then its clip is cut (ffmpeg, with
+sound, 2 s either side). Labels come from Claude via the Claude Code CLI
+(`claude -p`, the signed-in subscription) or the API with a key, with one
+prompt and JSON schema, falling back to rules if a call fails. A storyline
+is a thread (a plan, a conflict, a project), not a person; Claude continues
+one (and may retitle it) or starts a new one, and rewrites its summary.
+Only one engine run per recording at a time (Postgres advisory lock).
+
 Importance can change later (a quiet day-1 chat becomes the setup for a day-5
 blow-up), so moments are **re-scored** when an open loop resolves, and in an
 end-of-session pass that also merges duplicate storylines and flags unknown

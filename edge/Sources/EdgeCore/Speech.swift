@@ -28,8 +28,10 @@ public struct Utterance: Codable, Equatable, Sendable {
     public var duration: Double
     public var text: String
     public var words: [Word]
-    /// Who said it, if that could be told (see `SpeakerAttribution`).
+    /// Who said it, if that could be told (see `SpeakerAttribution`): their
+    /// name (or code) and backend person ID.
     public var speaker: String?
+    public var speakerID: String?
     /// How the speaker was decided: "mouth", "alone" or "off-screen".
     public var speakerBasis: SpeakerAttribution.Basis?
 

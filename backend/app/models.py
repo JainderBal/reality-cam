@@ -9,6 +9,14 @@ data can be revoked or expire:
 - ``ReferenceSample``: an original face crop / voice clip (kept so embeddings
   can be regenerated when the model is upgraded).
 - ``Embedding``: a face or voice vector tagged with the model that produced it.
+
+Context is built on recordings:
+
+- ``Observation``: something the edge agent saw or heard at a time in a
+  recording (a sentence, who was identified).
+- ``Moment``: a stretch of a recording worth knowing about (a conversation),
+  with a title, summary, labels and a score.
+- ``Storyline``: a thread that runs across moments, recordings and days.
 """
 
 import enum
@@ -30,6 +38,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -168,4 +177,111 @@ class Recording(Base):
     device: Mapped[str | None] = mapped_column(String(200))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Where the edge agent writes this recording's video pieces (index.json +
+    # segment-*.mp4); time 0 in observations is the start of these pieces.
+    media_dir: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = _now_column()
+
+
+class Observation(Base):
+    """Something seen or heard at time ``t`` (seconds into the recording)."""
+
+    __tablename__ = "observations"
+    __table_args__ = (Index("ix_observations_recording_t", "recording_id", "t"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    recording_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("recordings.id", ondelete="CASCADE"))
+    t: Mapped[float] = mapped_column(Float)
+    duration: Mapped[float] = mapped_column(Float, default=0)
+    kind: Mapped[str] = mapped_column(String(40))  # "speech", "identity", ...
+    person_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("people.id"), index=True)
+    text: Mapped[str | None] = mapped_column(Text)
+    data: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = _now_column()
+
+
+class MomentStatus(enum.StrEnum):
+    open = "open"  # still happening
+    closed = "closed"
+
+
+class Moment(Base):
+    __tablename__ = "moments"
+    __table_args__ = (Index("ix_moments_recording_start", "recording_id", "start_t"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    recording_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("recordings.id", ondelete="CASCADE"))
+    start_t: Mapped[float] = mapped_column(Float)
+    end_t: Mapped[float] = mapped_column(Float)
+    status: Mapped[MomentStatus] = mapped_column(
+        Enum(MomentStatus, name="moment_status"), default=MomentStatus.open
+    )
+    title: Mapped[str] = mapped_column(String(300), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    labels: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    # 0 (nothing happened) .. 1 (must keep).
+    score: Mapped[float] = mapped_column(Float, default=0)
+    # Who labelled it ("rules" or a model name) and up to which time.
+    labelled_by: Mapped[str | None] = mapped_column(String(100))
+    labelled_until: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime] = _now_column()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    people: Mapped[list["MomentPerson"]] = relationship(
+        back_populates="moment", cascade="all, delete-orphan"
+    )
+    storylines: Mapped[list["Storyline"]] = relationship(
+        secondary="moment_storylines", back_populates="moments"
+    )
+
+
+class MomentPerson(Base):
+    __tablename__ = "moment_people"
+
+    moment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("moments.id", ondelete="CASCADE"), primary_key=True
+    )
+    person_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("people.id"), primary_key=True, index=True
+    )
+    # Seconds of speech credited to them in this moment.
+    spoke_seconds: Mapped[float] = mapped_column(Float, default=0)
+
+    moment: Mapped[Moment] = relationship(back_populates="people")
+
+
+class StorylineStatus(enum.StrEnum):
+    open = "open"
+    resolved = "resolved"
+
+
+class Storyline(Base):
+    __tablename__ = "storylines"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(300))
+    summary: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[StorylineStatus] = mapped_column(
+        Enum(StorylineStatus, name="storyline_status"), default=StorylineStatus.open
+    )
+    created_at: Mapped[datetime] = _now_column()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    moments: Mapped[list[Moment]] = relationship(
+        secondary="moment_storylines", back_populates="storylines", order_by="Moment.created_at"
+    )
+
+
+class MomentStoryline(Base):
+    __tablename__ = "moment_storylines"
+
+    moment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("moments.id", ondelete="CASCADE"), primary_key=True
+    )
+    storyline_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("storylines.id", ondelete="CASCADE"), primary_key=True, index=True
+    )

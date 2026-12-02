@@ -41,10 +41,12 @@ public struct SmoothFollowConfig: Equatable, Sendable {
     public var followTilt: ClosedRange<Double> = -75...75
     /// Keep moving at a decaying speed for this long after losing the subject.
     public var coastSeconds: Double = 0.6
-    /// Then sweep the room for up to this long looking for them (0 = never).
-    public var searchSeconds: Double = 20
+    /// Then sweep the room once looking for anyone: to one end of the pan
+    /// range and back to the other. This caps how long that may take (0 =
+    /// never search).
+    public var searchSeconds: Double = 40
     /// Pan speed while sweeping, deg/s.
-    public var searchSpeed: Double = 30
+    public var searchSpeed: Double = 40
     /// How far behind its aim the camera's picture is (command delay plus
     /// capture/processing delay), in seconds. The subject's position in the
     /// room is estimated from where the camera was aimed this long ago;
@@ -58,8 +60,9 @@ public struct SmoothFollowConfig: Equatable, Sendable {
 /// Follows a subject the way a camera operator does: steers a moving aim
 /// point at a controlled speed that ramps up and down, leads a moving subject,
 /// and sends small position updates every frame. When the subject is lost it
-/// keeps going briefly, then sweeps the room (towards the side they left
-/// first) until they are found again.
+/// keeps going briefly, then makes exactly one sweep of the room: to one end
+/// of the pan range (towards where they went, unless told otherwise) and back
+/// to the other end. Then it stops and reports `searchFinished`.
 ///
 /// The error is measured from the image (where the subject is in the frame),
 /// so lag between the aim point and the real camera is corrected naturally.
@@ -69,6 +72,13 @@ public final class SmoothFollower {
     public private(set) var velocity = (pan: 0.0, tilt: 0.0)
     /// True while sweeping the room for a lost subject.
     public private(set) var isSearching = false
+    /// True once a full sweep found nobody (until someone is seen again).
+    public private(set) var searchFinished = false
+    /// Direction (+1 right, -1 left) for the next sweep, overriding the
+    /// subject's last direction, e.g. away from the door after an exit.
+    public var nextSearchDirection: Double?
+    /// 0 = not sweeping, 1 = first leg, 2 = back across to the other end.
+    private var searchLeg = 0
     private var lastSent: PTZ?
     private var lastTime: Double?
     private var lastSeen: Double?
@@ -93,6 +103,9 @@ public final class SmoothFollower {
         subjectWorld = nil
         subjectVelocity = (0, 0)
         isSearching = false
+        searchFinished = false
+        searchLeg = 0
+        nextSearchDirection = nil
         aimHistory = []
     }
 
@@ -102,6 +115,9 @@ public final class SmoothFollower {
         lastSeen = t - config.coastSeconds
         lastTime = lastTime ?? t
         searchDirection = direction >= 0 ? 1 : -1
+        nextSearchDirection = searchDirection
+        searchLeg = 0
+        searchFinished = false
         velocity = (0, 0)
     }
 
@@ -143,6 +159,8 @@ public final class SmoothFollower {
             let point = filtered.map { FramePoint(x: $0.x + a * (target.x - $0.x), y: $0.y + a * (target.y - $0.y)) } ?? target
             filtered = point
             lastSeen = t
+            searchLeg = 0
+            searchFinished = false
             let rawX = (point.x - config.framing.x) * config.horizontalFOV / zoom
             let rawY = -(point.y - config.framing.y) * config.verticalFOV / zoom
 
@@ -170,17 +188,37 @@ public final class SmoothFollower {
             let keep = 1 - (t - seen) / config.coastSeconds
             desired = (velocity.pan * keep, velocity.tilt * keep)
             if abs(subjectVelocity.pan) > 5 { searchDirection = subjectVelocity.pan > 0 ? 1 : -1 }
-        } else if let seen = lastSeen, t - seen < config.coastSeconds + config.searchSeconds {
-            // Sweep the room: first towards where they went, back across at the
-            // ends of the range, drifting tilt back to level.
-            isSearching = true
+        } else if let seen = lastSeen, !searchFinished, t - seen < config.coastSeconds + config.searchSeconds {
+            // One sweep of the room: to one end, then back to the other end,
+            // drifting tilt back to level. Then stop.
+            if searchLeg == 0 {
+                searchLeg = 1
+                if let direction = nextSearchDirection { searchDirection = direction >= 0 ? 1 : -1 }
+                nextSearchDirection = nil
+            }
             filtered = nil
             subjectWorld = nil
             subjectVelocity = (0, 0)
-            if aim.pan >= limits.pan.upperBound - 1 { searchDirection = -1 }
-            if aim.pan <= limits.pan.lowerBound + 1 { searchDirection = 1 }
-            desired = (config.searchSpeed * searchDirection, clampSpeed(-config.gain * aim.tilt * 0.5))
+            let atEnd = searchDirection > 0
+                ? aim.pan >= limits.pan.upperBound - 1
+                : aim.pan <= limits.pan.lowerBound + 1
+            if atEnd {
+                if searchLeg == 1 {
+                    searchLeg = 2
+                    searchDirection = -searchDirection
+                } else {
+                    searchFinished = true
+                    searchLeg = 0
+                }
+            }
+            if !searchFinished {
+                isSearching = true
+                desired = (config.searchSpeed * searchDirection, clampSpeed(-config.gain * aim.tilt * 0.5))
+            }
         } else {
+            if let seen = lastSeen, t - seen >= config.coastSeconds + config.searchSeconds, config.searchSeconds > 0 {
+                searchFinished = true  // ran out of time
+            }
             filtered = nil
             subjectWorld = nil
             subjectVelocity = (0, 0)

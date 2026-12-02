@@ -41,8 +41,13 @@ public final class PerceptionPipeline {
     // Room mode.
     /// Named positions and learned seats (needed for room / goto / save).
     public var memory: RoomMemory?
-    /// Go back to the home position after nobody has been seen for this long.
+    /// Without smooth following: go back home after nobody has been seen for
+    /// this long. With smooth following the camera instead makes one full
+    /// sweep of the room and goes home when it finds nobody.
     public var returnHomeAfter = 8.0
+    /// Losing someone within this many degrees of the home position (the
+    /// door) means they probably left: sweep away from the door first.
+    public var doorRadius = 25.0
     /// Someone whose framing has moved less than `settleDegrees` for
     /// `settleSeconds` has settled (e.g. sat down); that spot is learned as a seat.
     public var settleSeconds = 3.0
@@ -58,6 +63,7 @@ public final class PerceptionPipeline {
     private var steadyAnchor: PTZ?
     private var seated = false
     private var lastSeatLearned: (pan: Double, tilt: Double, t: Double)?
+    private var lossHandled = false
     private var pendingSearch = false
 
     public init(
@@ -239,15 +245,36 @@ public final class PerceptionPipeline {
             if point == nil {
                 steadySince = nil
                 seated = false
-                let emptyFor = lastTargetTime.map { t - $0 } ?? .infinity
+                let doorPosition = memory?.preset(home)
+                if !lossHandled, lastTargetTime != nil, let smooth, let door = doorPosition, let aim = smooth.aim {
+                    // Just lost them. Near the door: they probably left, so
+                    // sweep the rest of the room (away from the door) first.
+                    lossHandled = true
+                    if abs(aim.pan - door.pan) <= doorRadius {
+                        let limits = gimbal.limits
+                        let away = aim.pan == door.pan
+                            ? ((limits.pan.upperBound - aim.pan) >= (aim.pan - limits.pan.lowerBound) ? 1.0 : -1.0)
+                            : (aim.pan > door.pan ? 1.0 : -1.0)
+                        smooth.nextSearchDirection = away
+                    }
+                }
+                let nobodyFound: Bool
+                if lastTargetTime == nil {
+                    nobodyFound = true  // nobody seen since room mode started
+                } else if let smooth {
+                    nobodyFound = smooth.searchFinished  // one full sweep, nobody
+                } else {
+                    nobodyFound = t - lastTargetTime! > returnHomeAfter
+                }
                 if atHome {
                     state = .watching
-                } else if emptyFor > returnHomeAfter, let position = memory?.preset(home) {
+                } else if nobodyFound, let position = doorPosition {
                     goHome = position
                     atHome = true
                     state = .watching
                 }
             } else {
+                lossHandled = false
                 atHome = false
                 let aim = try smooth?.aim ?? gimbal.position()
                 let moved = steadyAnchor.map { max(abs(aim.pan - $0.pan), abs(aim.tilt - $0.tilt)) } ?? .infinity

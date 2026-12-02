@@ -33,10 +33,13 @@ public struct NormRect: Equatable, Sendable, Codable {
 public struct FaceDetection: Equatable, Sendable {
     public var box: NormRect
     public var confidence: Double
+    /// How far the face is turned left/right, in degrees (nil if unknown).
+    public var yaw: Double?
 
-    public init(box: NormRect, confidence: Double) {
+    public init(box: NormRect, confidence: Double, yaw: Double? = nil) {
         self.box = box
         self.confidence = confidence
+        self.yaw = yaw
     }
 }
 

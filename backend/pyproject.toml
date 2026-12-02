@@ -30,7 +30,7 @@ build-backend = "setuptools.build_meta"
 include = ["app*"]
 
 [tool.setuptools.package-data]
-"app.api" = ["review.html"]
+"app.api" = ["app.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

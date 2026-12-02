@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -70,10 +70,7 @@ def face_image(sample_id: uuid.UUID, session: SessionDep, settings: SettingsDep)
     return FileResponse(path, media_type="image/jpeg")
 
 
-REVIEW_PAGE = (Path(__file__).parent / "review.html").read_text()
-
-
-@router.get("/review", response_class=HTMLResponse)
-def review_page() -> str:
-    """Page to see the faces the camera has met and name or merge people."""
-    return REVIEW_PAGE
+@router.get("/review", include_in_schema=False)
+def review_page() -> RedirectResponse:
+    """The old people page is now a tab of the review app."""
+    return RedirectResponse("/app#people")

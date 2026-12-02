@@ -39,10 +39,15 @@ Reply with:
   logistics are low (0.1-0.3); a new plan, conflict, reveal or strong
   emotion is high (0.6-1). If the transcript is fragmentary, judge from what
   is there and keep the score modest.
-- storyline: continue an existing storyline when this moment develops it
-  (same people and topic, or the payoff of something set up earlier), using
-  its exact id; otherwise start a new one with a short title. Give the
-  storyline's updated summary (2-4 sentences covering everything so far), and
+- storyline: a storyline is one thread of the story (a plan, a conflict, a
+  relationship, a project), not a person. Continue an existing storyline
+  only when this moment develops that same thread (or pays off something set
+  up earlier), using its exact id; the same person talking about something
+  else is a new storyline. Otherwise start a new one with a short title
+  about the thread, e.g. "Jainder considers engineering", not "Jainder".
+  When continuing, you may give a better storyline_title if the current one
+  is vague (such as just a name); otherwise leave it empty. Give the
+  storyline's updated summary (2-4 sentences on that thread only), and
   resolved=true only if this moment clearly closes it.
 
 Transcripts come from automatic speech recognition and contain mistakes;
@@ -62,7 +67,10 @@ SCHEMA = {
             "type": "string",
             "description": "id of the storyline to continue, or empty",
         },
-        "storyline_title": {"type": "string", "description": "title of a new storyline, or empty"},
+        "storyline_title": {
+            "type": "string",
+            "description": "new storyline title, a better title when continuing, or empty",
+        },
         "storyline_summary": {"type": "string"},
         "storyline_resolved": {"type": "boolean"},
     },
@@ -182,8 +190,9 @@ def to_labels(out: dict, context: MomentContext) -> Labels:
     known = {str(s.id): s.id for s in context.storylines}
     choice = None
     sid = out.get("storyline_id", "").strip()
+    title = out.get("storyline_title", "").strip()
     if out.get("storyline_action") == "continue" and sid in known:
-        choice = StorylineChoice(existing_id=known[sid])
+        choice = StorylineChoice(existing_id=known[sid], rename=title or None)
     elif out.get("storyline_title", "").strip():
         choice = StorylineChoice(new_title=out["storyline_title"].strip())
     if choice:

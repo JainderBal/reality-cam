@@ -75,6 +75,7 @@ class StorylineChoice:
 
     existing_id: uuid.UUID | None = None
     new_title: str | None = None
+    rename: str | None = None  # a better title for the existing storyline
     summary: str | None = None  # the storyline's updated summary
     resolved: bool = False
 
@@ -392,6 +393,8 @@ def _label(session: Session, moment: Moment, labeller: Labeller) -> None:
     storyline = None
     if choice.existing_id is not None:
         storyline = session.get(Storyline, choice.existing_id)
+        if storyline is not None and choice.rename:
+            storyline.title = choice.rename[:300]
     if storyline is None and choice.new_title:
         # Re-labelling an open moment shouldn't create a second new storyline.
         current = moment.storylines[0] if moment.storylines else None

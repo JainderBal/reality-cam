@@ -155,3 +155,10 @@ def test_cli_gets_the_long_lived_token():
     fake = cli_reply({"is_error": False, "structured_output": ANSWER})
     ClaudeCliLabeller(runner=fake.runner, oauth_token="tok").label(context())
     assert fake.calls[0][2]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"
+
+
+def test_continuing_can_retitle_a_vague_storyline():
+    answer = {**ANSWER, "storyline_title": "Jainder builds a tracking camera"}
+    fake = cli_reply({"is_error": False, "structured_output": answer})
+    choice = ClaudeCliLabeller(runner=fake.runner).label(context()).storyline
+    assert (choice.existing_id, choice.rename) == (STORY, "Jainder builds a tracking camera")

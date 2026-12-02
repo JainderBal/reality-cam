@@ -192,7 +192,12 @@ def test_labeller_sees_working_memory_and_storylines(client, session):
     say(client, rec, 1, "Earlier today", jai)
     say(client, rec, 60, "The payoff", jai)
     model = FakeModel(
-        StorylineChoice(existing_id=storyline.id, summary="Set up, then paid off", resolved=True)
+        StorylineChoice(
+            existing_id=storyline.id,
+            rename="The long game",
+            summary="Set up, then paid off",
+            resolved=True,
+        )
     )
     process_recording(session, rec, model, settings, final=True)
 
@@ -203,7 +208,11 @@ def test_labeller_sees_working_memory_and_storylines(client, session):
     assert storyline.id in [s.id for s in last.storylines]
     session.expire_all()
     s = session.get(Storyline, storyline.id)
-    assert (s.status.value, s.summary) == ("resolved", "Set up, then paid off")
+    assert (s.title, s.status.value, s.summary) == (
+        "The long game",
+        "resolved",
+        "Set up, then paid off",
+    )
     m = (
         session.query(Moment)
         .filter_by(recording_id=rec, status=MomentStatus.closed)

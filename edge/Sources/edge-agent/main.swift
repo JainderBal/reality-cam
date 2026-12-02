@@ -223,10 +223,15 @@ final class FrameProcessor: @unchecked Sendable {
         return (frames, scrambled, faces, lastPosition)
     }
 
-    /// Who was alone on screen during this time, if anyone (see SpeakerAttribution).
-    func speaker(from start: Double, to end: Double) -> String? {
-        lock.withLock { attribution.speaker(from: start, to: end) }
+    /// Who spoke during this time, and how that was decided (see SpeakerAttribution).
+    func speaker(from start: Double, to end: Double) -> (speaker: String?, basis: SpeakerAttribution.Basis?) {
+        lock.withLock { attribution.attribute(from: start, to: end) }
     }
+
+    /// Measure mouths (for crediting speech); only needed with --speech.
+    var watchMouths = false
+    private let mouthDebug = ProcessInfo.processInfo.environment["RC_MOUTH_DEBUG"] == "1"
+    private var mouthDebugLast = 0.0
 
     /// Fingerprint a few faces and ask the backend who they are (async).
     private func identify(_ observations: [FaceObservation], _ faces: [FaceDetection], _ pixels: CVPixelBuffer, _ t: Double) {
@@ -318,10 +323,20 @@ final class FrameProcessor: @unchecked Sendable {
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
             identify(result.observations, people.faces, pixels, t)
-            lock.withLock {
-                // Who is on screen now, for crediting speech to them.
-                let visible = result.observations.compactMap { o in identities[o.trackID].map { $0.name ?? $0.code } }
-                attribution.record(visible, at: t)
+            if watchMouths {
+                // Who is on screen now and how open their mouths are, for
+                // crediting speech to them.
+                let known: [(name: String, box: NormRect)] = lock.withLock {
+                    result.observations.compactMap { o in identities[o.trackID].map { ($0.name ?? $0.code, o.box) } }
+                }
+                let mouths = detector.mouthOpenness(of: known.map(\.box), in: pixels)
+                let seen = zip(known, mouths).map { SpeakerAttribution.Seen($0.0.name, mouth: $0.1) }
+                lock.withLock { attribution.record(seen, at: t) }
+                if mouthDebug, t - mouthDebugLast >= 0.2 {
+                    mouthDebugLast = t
+                    let text = seen.map { "\($0.name)=\($0.mouth.map { String(format: "%.3f", $0) } ?? "-")" }
+                    FileHandle.standardError.write(Data("edge-agent: mouth \(String(format: "%.1f", t)) \(text.joined(separator: " "))\n".utf8))
+                }
             }
             if let seat = result.learnedSeat { out.emit(SeatLine(t: t, pan: seat.pan, tilt: seat.tilt, visits: seat.visits)) }
             if let move = result.gimbalMove {
@@ -500,13 +515,14 @@ if options.speech {
     do {
         transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock) { utterance in
             var u = utterance
-            u.speaker = processor.speaker(from: u.t, to: u.t + u.duration)
+            (u.speaker, u.speakerBasis) = processor.speaker(from: u.t, to: u.t + u.duration)
             out.emit(u)
         }
     } catch {
         fail("\(error)")
     }
     transcriber!.log = { log($0) }
+    processor.watchMouths = true
     log("transcribing from \(transcriber!.microphoneName) (on-device)")
 }
 

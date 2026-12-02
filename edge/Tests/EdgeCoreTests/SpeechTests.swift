@@ -38,22 +38,65 @@ import Testing
 }
 
 @Suite struct SpeakerAttributionTests {
-    @Test func loneVisiblePersonIsTheSpeaker() {
-        var a = SpeakerAttribution()
-        for i in 0..<50 { a.record(["Jainder"], at: Double(i) / 10) }
-        #expect(a.speaker(from: 1, to: 3) == "Jainder")
+    typealias Seen = SpeakerAttribution.Seen
+
+    /// A talking mouth: openness swinging 0.02-0.06 every few frames.
+    private func talking(_ i: Int) -> Double { [0.02, 0.05, 0.06, 0.03][i % 4] }
+    /// A still mouth: tiny jitter around 0.016.
+    private func still(_ i: Int) -> Double { 0.016 + (i % 2 == 0 ? 0.001 : -0.001) }
+
+    /// 30 frames a second from 0 to `seconds`.
+    private func film(_ a: inout SpeakerAttribution, seconds: Double = 5, _ people: (Int) -> [Seen]) {
+        for i in 0..<Int(seconds * 30) { a.record(people(i), at: Double(i) / 30) }
     }
 
-    @Test func severalPeopleOnScreenIsUnknown() {
+    @Test func loneVisiblePersonIsTheSpeaker() {
         var a = SpeakerAttribution()
-        for i in 0..<50 { a.record(["Jainder", "Mia"], at: Double(i) / 10) }
-        #expect(a.speaker(from: 1, to: 3) == nil)
+        film(&a) { _ in [Seen("Jainder")] }  // lips not visible
+        #expect(a.attribute(from: 1, to: 3) == ("Jainder", .alone))
+    }
+
+    @Test func severalPeopleWithoutLipsIsUnknown() {
+        var a = SpeakerAttribution()
+        film(&a) { _ in [Seen("Jainder"), Seen("Mia")] }
+        #expect(a.attribute(from: 1, to: 3) == (nil, nil))
     }
 
     @Test func nobodyOrMostlyNobodyIsUnknown() {
         var a = SpeakerAttribution()
-        for i in 0..<50 { a.record(i % 3 == 0 ? ["Jainder"] : [], at: Double(i) / 10) }
+        film(&a) { i in i % 3 == 0 ? [Seen("Jainder")] : [] }
         #expect(a.speaker(from: 0, to: 5) == nil)
         #expect(SpeakerAttribution().speaker(from: 0, to: 1) == nil)
+    }
+
+    @Test func theMovingMouthIsTheSpeakerAmongSeveral() {
+        var a = SpeakerAttribution()
+        film(&a) { i in [Seen("Jainder", mouth: still(i)), Seen("Mia", mouth: talking(i))] }
+        #expect(a.attribute(from: 1, to: 3) == ("Mia", .mouth))
+    }
+
+    @Test func twoMouthsMovingAlikeIsUnknown() {
+        var a = SpeakerAttribution()
+        film(&a) { i in [Seen("Jainder", mouth: talking(i)), Seen("Mia", mouth: talking(i + 1))] }
+        #expect(a.speaker(from: 1, to: 3) == nil)
+    }
+
+    @Test func stillMouthsThroughALongSentenceMeansOffCamera() {
+        var a = SpeakerAttribution()
+        film(&a) { i in [Seen("Jainder", mouth: still(i))] }
+        #expect(a.attribute(from: 1, to: 3) == (nil, .offScreen))
+    }
+
+    @Test func aShortWordWithAStillMouthFallsBackToWhoIsOnScreen() {
+        // On the Pocket 3 a quick word barely shows in the lips.
+        var a = SpeakerAttribution()
+        film(&a) { i in [Seen("Jainder", mouth: still(i))] }
+        #expect(a.attribute(from: 1, to: 1.8) == ("Jainder", .alone))
+    }
+
+    @Test func inBetweenMovementFallsBackToWhoIsOnScreen() {
+        var a = SpeakerAttribution()
+        film(&a) { i in [Seen("Jainder", mouth: 0.016 + (i % 2 == 0 ? 0.007 : -0.007))] }
+        #expect(a.attribute(from: 1, to: 3) == ("Jainder", .alone))
     }
 }

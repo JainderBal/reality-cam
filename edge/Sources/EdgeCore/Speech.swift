@@ -30,6 +30,8 @@ public struct Utterance: Codable, Equatable, Sendable {
     public var words: [Word]
     /// Who said it, if that could be told (see `SpeakerAttribution`).
     public var speaker: String?
+    /// How the speaker was decided: "mouth", "alone" or "off-screen".
+    public var speakerBasis: SpeakerAttribution.Basis?
 
     public struct Word: Codable, Equatable, Sendable {
         public var text: String
@@ -46,36 +48,117 @@ public struct Utterance: Codable, Equatable, Sendable {
     }
 }
 
-/// Remembers who was visible when, to attribute speech: if exactly one known
-/// person was on screen for most of an utterance, they probably said it.
-/// (With several people on screen it returns nil; proper "who is talking"
-/// needs per-person microphones or voice diarization.)
+/// Works out who said something from what the camera saw at the time.
+///
+/// 1. Whose mouth was moving: talking makes the gap between the lips change
+///    quickly, so the person whose mouth openness varies clearly more than
+///    anyone else's is the speaker.
+/// 2. If, through a longer sentence, everyone on screen kept their mouth
+///    almost perfectly still, the speaker is off camera: nobody on screen is
+///    credited. (Short words are never judged this way: on the Pocket 3 a
+///    quick word barely shows in the lip landmarks.)
+/// 3. Otherwise (lips not visible, e.g. side-on), the person alone on screen
+///    for most of the sentence, if there was one.
 public struct SpeakerAttribution: Sendable {
-    /// Fraction of samples in the utterance that must show exactly that person.
+    /// Someone seen in one frame: their name (or code) and mouth openness.
+    public struct Seen: Equatable, Sendable {
+        public var name: String
+        public var mouth: Double?
+        public init(_ name: String, mouth: Double? = nil) {
+            self.name = name
+            self.mouth = mouth
+        }
+    }
+
+    public enum Basis: String, Codable, Sendable {
+        /// Their mouth was moving.
+        case mouth
+        /// They were the only person on screen.
+        case alone
+        /// Everyone on screen had a still mouth: the speaker was off camera.
+        case offScreen = "off-screen"
+    }
+
+    /// Mouth movement (standard deviation of openness, as a fraction of face
+    /// height) that counts as talking. Measured on the Pocket 3 at ~2 m:
+    /// talking 0.008-0.05 (usually ~0.013), quiet 0.0015-0.005.
+    public var talkingMovement = 0.008
+    /// Below this a mouth counts as still...
+    public var stillMovement = 0.004
+    /// ...but only over a sentence at least this long, with this many readings.
+    public var offScreenMinimumSeconds = 1.5
+    public var offScreenMinimumSamples = 20
+    /// Lips move a little before and after the sound; look this much wider.
+    public var mouthPadding = 0.3
+    /// The speaker's mouth must move this many times more than anyone else's.
+    public var dominance = 1.5
+    /// Mouth readings needed to judge someone.
+    public var minimumMouthSamples = 5
+    /// For the "alone on screen" rule: fraction of frames showing only them.
     public var minimumShare = 0.6
     /// Keep this many seconds of history.
     public var historySeconds = 120.0
-    private var samples: [(t: Double, people: [String])] = []
+    private var samples: [(t: Double, people: [Seen])] = []
 
     public init() {}
 
-    /// Record who is visible at time `t` (person names or codes).
-    public mutating func record(_ people: [String], at t: Double) {
+    /// Record who is visible at time `t`.
+    public mutating func record(_ people: [Seen], at t: Double) {
         samples.append((t, people))
         if let first = samples.first, t - first.t > historySeconds {
             samples.removeAll { t - $0.t > historySeconds }
         }
     }
 
-    public func speaker(from start: Double, to end: Double) -> String? {
+    /// Who spoke between `start` and `end`, and how that was decided.
+    public func attribute(from start: Double, to end: Double) -> (speaker: String?, basis: Basis?) {
         let window = samples.filter { $0.t >= start && $0.t <= end }
-        guard !window.isEmpty else { return nil }
-        var counts: [String: Int] = [:]
-        for s in window where s.people.count == 1 { counts[s.people[0], default: 0] += 1 }
-        guard let best = counts.max(by: { $0.value < $1.value }),
-              Double(best.value) / Double(window.count) >= minimumShare
-        else { return nil }
-        return best.key
+        guard !window.isEmpty else { return (nil, nil) }
+
+        // How much each person's mouth moved, and how often they were seen.
+        var mouths: [String: [Double]] = [:]
+        var appearances: [String: Int] = [:]
+        for sample in window {
+            for person in sample.people { appearances[person.name, default: 0] += 1 }
+        }
+        for sample in samples where sample.t >= start - mouthPadding && sample.t <= end + mouthPadding {
+            for person in sample.people {
+                if let m = person.mouth { mouths[person.name, default: []].append(m) }
+            }
+        }
+        let movement = mouths.compactMapValues { values -> Double? in
+            guard values.count >= minimumMouthSamples else { return nil }
+            let mean = values.reduce(0, +) / Double(values.count)
+            return (values.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(values.count)).squareRoot()
+        }
+        let ranked = movement.sorted { $0.value > $1.value }
+        if let top = ranked.first, top.value >= talkingMovement,
+           ranked.count == 1 || top.value >= dominance * ranked[1].value
+        {
+            return (top.key, .mouth)
+        }
+
+        // A longer sentence, and everyone on screen for most of it had a
+        // clearly still mouth throughout.
+        let present = appearances.filter { Double($0.value) / Double(window.count) >= minimumShare }.map(\.key)
+        if end - start >= offScreenMinimumSeconds, !present.isEmpty,
+           present.allSatisfy({ (mouths[$0]?.count ?? 0) >= offScreenMinimumSamples && (movement[$0] ?? .infinity) < stillMovement })
+        {
+            return (nil, .offScreen)
+        }
+
+        var alone: [String: Int] = [:]
+        for sample in window where sample.people.count == 1 { alone[sample.people[0].name, default: 0] += 1 }
+        if let best = alone.max(by: { $0.value < $1.value }),
+           Double(best.value) / Double(window.count) >= minimumShare
+        {
+            return (best.key, .alone)
+        }
+        return (nil, nil)
+    }
+
+    public func speaker(from start: Double, to end: Double) -> String? {
+        attribute(from: start, to: end).speaker
     }
 }
 

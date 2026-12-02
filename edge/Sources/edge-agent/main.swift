@@ -24,6 +24,7 @@ struct Options {
     var motion = "smooth"
     var roomMemory: String?
     var record: String?
+    var backend: String?
     var keepMinutes: Double = 5
 
     static let usage = """
@@ -40,6 +41,8 @@ struct Options {
           --snapshot PATH  save the first frame as a JPEG (to check what the camera sees)
           --motion M       smooth (default: continuous, eased motion) or step (older
                            jump-and-stop motion, kept for comparison)
+          --backend URL    recognise people via the backend (e.g. http://127.0.0.1:8000);
+                           new faces become unnamed people to name at URL/review
           --record DIR     record 10-second MP4 pieces into DIR (rolling buffer)
           --keep-minutes N keep the last N minutes of pieces (default 5; 0 = keep all)
           --room-memory P  file for saved positions and learned seats (default:
@@ -66,6 +69,10 @@ struct Options {
             case "--snapshot": options.snapshot = try value(for: arg, &it)
             case "--room-memory": options.roomMemory = try value(for: arg, &it)
             case "--record": options.record = try value(for: arg, &it)
+            case "--backend":
+                let v = try value(for: arg, &it)
+                guard let url = URL(string: v), url.scheme?.hasPrefix("http") == true else { throw UsageError("--backend needs an http(s) URL") }
+                options.backend = url.absoluteString
             case "--keep-minutes":
                 guard let n = Double(try value(for: arg, &it)), n >= 0 else { throw UsageError("--keep-minutes needs a number >= 0") }
                 options.keepMinutes = n
@@ -121,6 +128,17 @@ final class JSONLines: @unchecked Sendable {
     }
 }
 
+/// A face track was matched to a person (or that changed).
+struct IdentityLine: Encodable {
+    let kind = "identity"
+    let t: Double
+    let trackID: Int
+    let personID: String
+    let code: String
+    let name: String?
+    let status: String
+}
+
 /// Room mode learned (or reinforced) a seat.
 struct SeatLine: Encodable {
     let kind = "seat"
@@ -161,6 +179,10 @@ final class FrameProcessor: @unchecked Sendable {
     private var snapshotPath: String?
     private var lastSize = ""
     var recorder: SegmentRecorder?
+    var sightings: SightingClient?
+    private let fingerprinter = FaceFingerprinter()
+    private var scheduler = IdentityScheduler()
+    private var identities: [Int: Identity] = [:]
 
     init(pipeline: PerceptionPipeline, out: JSONLines, snapshotPath: String?) {
         self.pipeline = pipeline
@@ -191,6 +213,44 @@ final class FrameProcessor: @unchecked Sendable {
         lock.lock()
         defer { frames = 0; scrambled = 0; faces = 0; lock.unlock() }
         return (frames, scrambled, faces, lastPosition)
+    }
+
+    /// Fingerprint a few faces and ask the backend who they are (async).
+    private func identify(_ observations: [FaceObservation], _ faces: [FaceDetection], _ pixels: CVPixelBuffer, _ t: Double) {
+        guard let sightings else { return }
+        var yaws: [Int: Double?] = [:]
+        for (o, f) in zip(observations, faces) { yaws[o.trackID] = f.yaw }
+        lock.lock()
+        let picked = scheduler.pick(observations, yaws: yaws, at: t)
+        lock.unlock()
+        for trackID in picked {
+            guard let o = observations.first(where: { $0.trackID == trackID }),
+                  let print = try? fingerprinter.fingerprint(o.box, in: pixels)
+            else {
+                lock.withLock { scheduler.finished(trackID, identified: false) }
+                continue
+            }
+            sightings.send(print) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let identity):
+                    let ok = identity.status != "uncertain"
+                    let changed: Bool = self.lock.withLock {
+                        self.scheduler.finished(trackID, identified: ok)
+                        let old = self.identities[trackID]
+                        self.identities[trackID] = identity
+                        return old?.personID != identity.personID || old?.name != identity.name
+                    }
+                    if changed {
+                        self.out.emit(IdentityLine(t: t, trackID: trackID, personID: identity.personID,
+                                                   code: identity.code, name: identity.name, status: identity.status))
+                    }
+                case .failure(let error):
+                    self.lock.withLock { self.scheduler.finished(trackID, identified: false) }
+                    FileHandle.standardError.write(Data("edge-agent: backend: \(error.localizedDescription)\n".utf8))
+                }
+            }
+        }
     }
 
     func handle(_ pixels: CVPixelBuffer, _ time: CMTime) {
@@ -246,6 +306,7 @@ final class FrameProcessor: @unchecked Sendable {
             let result = try pipeline.process(people.faces, bodies: people.bodies, at: t)
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
+            identify(result.observations, people.faces, pixels, t)
             if let seat = result.learnedSeat { out.emit(SeatLine(t: t, pan: seat.pan, tilt: seat.tilt, visits: seat.visits)) }
             if let move = result.gimbalMove {
                 out.emit(GimbalLine(t: t, pan: move.pan, tilt: move.tilt, zoom: move.zoom))
@@ -322,6 +383,9 @@ do {
 }
 if options.directive == .wide { try? pipeline.setDirective(.wide) }
 let processor = FrameProcessor(pipeline: pipeline, out: out, snapshotPath: options.snapshot)
+if let backend = options.backend.flatMap(URL.init(string:)) {
+    processor.sightings = SightingClient(baseURL: backend)
+}
 if let dir = options.record {
     do {
         processor.recorder = try SegmentRecorder(

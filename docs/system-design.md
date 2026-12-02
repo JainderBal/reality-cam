@@ -83,6 +83,18 @@ separate service so it can move to a server later.
   0.008-0.05 of face height (standard deviation), quiet by 0.0015-0.005;
   a single quick word often barely shows, so it never counts as off-screen.
   Voice-based speaker ID (for people off camera) is still to come.
+- **Following a conversation (built):** with `--speech`, auto mode uses who
+  is moving their lips (every face, over the last second) and whether words
+  are being heard. People who fit in the frame together are framed together
+  (leaning towards the speaker; they stay together until clearly too far
+  apart); otherwise the camera follows whoever talks, switching after 0.7 s
+  of talking and at most every 2 s. Speech while every visible mouth is still
+  for 1.5 s means the speaker is off camera: it turns to where it last saw
+  someone outside the view (one target for the whole turn), or looks around
+  the room once if it never saw them. Faces often drop out of detection for a
+  few frames, so tracks survive ~0.7 s of misses and re-link by distance, and
+  anyone seen in the last 2.5 s still counts as present. Not yet: reacting to
+  loudness or sudden sounds (screams, laughter).
 - **Gimbal loop:** one `GimbalDriver` interface, implemented by `UVCGimbal`
   (real Pocket 3) and `SimulatedGimbal` (development), and possibly later an
   ActiveTrack-assisted mode. Two speeds:
@@ -116,6 +128,7 @@ prompt and JSON schema, falling back to rules if a call fails. A storyline
 is a thread (a plan, a conflict, a project), not a person; Claude continues
 one (and may retitle it) or starts a new one, and rewrites its summary.
 Only one engine run per recording at a time (Postgres advisory lock).
+A storyline left without moments (a moment re-labelled elsewhere) is deleted.
 
 Importance can change later (a quiet day-1 chat becomes the setup for a day-5
 blow-up), so moments are **re-scored** when an open loop resolves, and in an

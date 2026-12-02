@@ -384,6 +384,16 @@ def _search_text(moment: Moment, context: MomentContext) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def drop_empty_storylines(session: Session, storylines: list[Storyline]) -> None:
+    """Delete storylines that no longer have any moments (e.g. a moment was
+    re-labelled into a different storyline than it first started)."""
+    for s in storylines:
+        session.refresh(s, ["moments"])
+        if not s.moments:
+            session.delete(s)
+    session.flush()
+
+
 def search_text_for(session: Session, moment: Moment) -> str:
     """Rebuild a moment's search text (after a correction)."""
     return _search_text(moment, _context(session, moment))
@@ -425,5 +435,7 @@ def _label(session: Session, moment: Moment, labeller: Labeller) -> None:
         storyline.summary = moment.summary[:500]
     storyline.status = StorylineStatus.resolved if choice.resolved else StorylineStatus.open
     storyline.updated_at = func.now()
+    previous = [s for s in moment.storylines if s is not storyline]
     moment.storylines = [storyline]
     session.flush()
+    drop_empty_storylines(session, previous)

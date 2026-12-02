@@ -82,4 +82,29 @@ private func face(_ x: Double, _ y: Double, size: Double = 0.2) -> FaceDetection
         let json = String(decoding: try encoder.encode(obs), as: UTF8.self)
         #expect(json == #"{"box":{"height":0.4,"width":0.3,"x":0.1,"y":0.2},"confidence":0.9,"kind":"face","t":1.5,"trackID":3}"#)
     }
+
+    @Test func faceThatMovedTooFarToOverlapKeepsItsID() {
+        // The camera turned: the box jumped 0.1 to the side (no overlap).
+        var tracker = FaceTracker()
+        let id = tracker.update([face(0.3, 0.3)])
+        #expect(tracker.update([face(0.4, 0.3)]) == id)
+        #expect(tracker.update([face(0.75, 0.3)]) != id)  // too far: someone else
+    }
+
+    @Test func nearbyFacesDontSwapIDs() {
+        var tracker = FaceTracker()
+        let ids = tracker.update([face(0.3, 0.3), face(0.45, 0.3)])
+        #expect(tracker.update([face(0.32, 0.3), face(0.47, 0.3)]) == ids)
+    }
+
+    @Test func detectorDropoutsKeepTheSameIDs() {
+        // A face missed 6 of every 15 frames (as seen live) keeps one ID.
+        var tracker = FaceTracker()
+        var seen = Set<Int>()
+        for i in 0..<150 where i % 15 >= 6 {
+            seen.formUnion(tracker.update([face(0.6, 0.3)]))
+            if i % 15 == 14 { for _ in 0..<6 { _ = tracker.update([]) } }
+        }
+        #expect(seen.count == 1)
+    }
 }

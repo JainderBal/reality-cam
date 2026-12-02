@@ -69,6 +69,10 @@ public struct FaceObservation: Equatable, Sendable, Codable {
 public struct FaceTracker: Sendable {
     public var minIoU: Double
     public var maxMissedFrames: Int
+    /// If boxes don't overlap enough (the camera moved, the face turned), a
+    /// detection still continues a track whose face centre is this close
+    /// (fraction of the frame), nearest first.
+    public var maxJump: Double
 
     private var tracks: [Track] = []
     private var nextID = 1
@@ -79,9 +83,13 @@ public struct FaceTracker: Sendable {
         var missed: Int
     }
 
-    public init(minIoU: Double = 0.3, maxMissedFrames: Int = 5) {
+    /// Faces often drop out of detection for a few frames (turned side-on,
+    /// at the edge of the frame); keeping their track ~0.7 s keeps who is
+    /// who (and their mouth history) steady.
+    public init(minIoU: Double = 0.3, maxMissedFrames: Int = 20, maxJump: Double = 0.12) {
         self.minIoU = minIoU
         self.maxMissedFrames = maxMissedFrames
+        self.maxJump = maxJump
     }
 
     /// Number of live tracks (including briefly missed ones).
@@ -102,6 +110,24 @@ public struct FaceTracker: Sendable {
         var ids = [Int?](repeating: nil, count: detections.count)
         var usedTracks = Set<Int>()
         for pair in pairs where ids[pair.detection] == nil && !usedTracks.contains(pair.track) {
+            ids[pair.detection] = tracks[pair.track].id
+            tracks[pair.track].box = detections[pair.detection].box
+            tracks[pair.track].missed = 0
+            usedTracks.insert(pair.track)
+        }
+
+        // Then by distance, for faces that moved too far to overlap.
+        var near: [(track: Int, detection: Int, distance: Double)] = []
+        for (ti, track) in tracks.enumerated() where !usedTracks.contains(ti) {
+            for (di, detection) in detections.enumerated() where ids[di] == nil {
+                let dx = track.box.center.x - detection.box.center.x
+                let dy = track.box.center.y - detection.box.center.y
+                let d = (dx * dx + dy * dy).squareRoot()
+                if d <= maxJump { near.append((ti, di, d)) }
+            }
+        }
+        near.sort { $0.distance < $1.distance }
+        for pair in near where ids[pair.detection] == nil && !usedTracks.contains(pair.track) {
             ids[pair.detection] = tracks[pair.track].id
             tracks[pair.track].box = detections[pair.detection].box
             tracks[pair.track].missed = 0

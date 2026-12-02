@@ -5,7 +5,10 @@
 /// `FollowDirective` (set by the agent):
 ///
 /// - `.auto`: follow the largest face, staying locked on it until it is lost,
-///   so the camera doesn't jump between people.
+///   so the camera doesn't jump between people. With conversation cues (who
+///   is moving their lips, whether speech is heard), it frames people who fit
+///   together, otherwise follows whoever is talking, and turns back to
+///   someone talking off camera (see `ConversationFocus`).
 /// - `.track(id)`: follow that face only; if it leaves the frame, hold.
 /// - `.hold` / `.wide`: don't move (wide zooms out first).
 ///
@@ -65,6 +68,18 @@ public final class PerceptionPipeline {
     private var lastSeatLearned: (pan: Double, tilt: Double, t: Double)?
     private var lossHandled = false
     private var pendingSearch = false
+
+    // Conversations (auto mode).
+    public var focus = ConversationFocus()
+    private var people = PeopleMemory()
+    /// Someone missed by the detector (or just outside the frame) still counts
+    /// as present for this long, so a brief dropout doesn't break up a group.
+    public var presentSeconds = 2.5
+    /// Look around for an unseen speaker at most this often.
+    public var speakerSearchEvery = 15.0
+    private var lastSpeakerSearch: Double?
+    private var searchingForSpeaker = false
+    private var offScreenTarget: (pan: Double, tilt: Double)?
 
     public init(
         gimbal: GimbalDriver,
@@ -140,6 +155,9 @@ public final class PerceptionPipeline {
             return
         }
         directive = new
+        focus.reset()
+        searchingForSpeaker = false
+        offScreenTarget = nil
         if !steers {
             smooth?.reset()
             lastTargetPoint = nil
@@ -169,10 +187,36 @@ public final class PerceptionPipeline {
     /// Process one frame. `t` is seconds since the recording started.
     /// `bodies` (upper-body boxes) let it keep following someone whose face
     /// isn't visible, e.g. turned away while walking.
-    public func process(_ detections: [FaceDetection], bodies: [NormRect] = [], at t: Double) throws -> FrameResult {
+    /// `cues` (who is talking) make auto mode follow the conversation.
+    public func process(
+        _ detections: [FaceDetection], bodies: [NormRect] = [], cues: ConversationCues? = nil, at t: Double
+    ) throws -> FrameResult {
         let ids = tracker.update(detections)
         let observations = zip(detections, ids).map { detection, id in
             FaceObservation(t: t, trackID: id, box: detection.box, confidence: detection.confidence)
+        }
+        // Where each visible face is in the room (for turning back to someone
+        // talking off camera).
+        var visiblePlaces: [Int: (pan: Double, tilt: Double)] = [:]
+        // People seen moments ago, placed where they'd be in this frame.
+        var present: [FaceObservation] = []
+        if let smooth, let aim = smooth.aim {
+            let zoom = max(aim.zoomFactor, 1)
+            let (hFOV, vFOV) = (smooth.config.horizontalFOV / zoom, smooth.config.verticalFOV / zoom)
+            for o in observations {
+                let place = (pan: aim.pan + (o.box.center.x - 0.5) * hFOV,
+                             tilt: aim.tilt - (o.box.center.y - 0.5) * vFOV)
+                visiblePlaces[o.trackID] = place
+                people.saw(trackID: o.trackID, pan: place.pan, tilt: place.tilt, width: o.box.width * hFOV, at: t)
+            }
+            present = people.recentlyPresent(visible: visiblePlaces, within: presentSeconds, at: t).map { p in
+                let width = p.width / hFOV
+                let cx = 0.5 + (p.pan - aim.pan) / hFOV
+                let cy = 0.5 - (p.tilt - aim.tilt) / vFOV
+                return FaceObservation(t: t, trackID: p.trackID,
+                                       box: NormRect(x: cx - width / 2, y: cy - width / 2, width: width, height: width),
+                                       confidence: 0)
+            }
         }
         if let seen = lastTargetTime, t - seen > memorySeconds { lastTargetPoint = nil }
 
@@ -215,7 +259,51 @@ public final class PerceptionPipeline {
             followedTrackID = directive.trackID
             state = point == nil ? .lost : .tracking
         case .auto:
-            if let face = observations.first(where: { $0.trackID == followedTrackID }) ?? nearestFace(observations) {
+            let decision = cues.map {
+                focus.decide(observations, present: present, cues: $0, current: followedTrackID, at: t)
+            }
+            if decision != .offScreenSpeaker { offScreenTarget = nil }
+            // Looking around for an unseen speaker: ignore quiet faces until
+            // someone talking is in view (or the sweep ends).
+            let talker = observations.first { (cues?.talking[$0.trackID] ?? 0) >= focus.config.talking }
+            if searchingForSpeaker, talker == nil, smooth?.isSearching == true || pendingSearch {
+                point = nil
+                followedTrackID = nil
+            } else if searchingForSpeaker, let talker {
+                searchingForSpeaker = false
+        offScreenTarget = nil
+                followedTrackID = talker.trackID
+                point = talker.box.center
+            } else if case .group(let center, let speaker) = decision {
+                group = true
+                followedTrackID = speaker
+                point = center
+            } else if case .follow(let id) = decision, let face = observations.first(where: { $0.trackID == id }) {
+                followedTrackID = id
+                point = face.box.center
+            } else if case .offScreenSpeaker = decision, let smooth, let aim = smooth.aim,
+                      let place = offScreenTarget ?? people.lastOffScreen(
+                          visible: visiblePlaces, aim: aim.pan,
+                          halfView: smooth.config.horizontalFOV / max(aim.zoomFactor, 1) / 2)
+            {
+                // Keep the same target for the whole turn (on the way, the
+                // person we turned away from becomes "off screen" too).
+                offScreenTarget = place
+                // Turn towards where the other person was last seen.
+                followedTrackID = nil
+                let zoom = max(aim.zoomFactor, 1)
+                point = FramePoint(x: 0.5 + (place.pan - aim.pan) * zoom / smooth.config.horizontalFOV,
+                                   y: 0.5 - (place.tilt - aim.tilt) * zoom / smooth.config.verticalFOV)
+            } else if case .offScreenSpeaker = decision, smooth != nil,
+                      t - (lastSpeakerSearch ?? -.infinity) >= speakerSearchEvery
+            {
+                // Someone we've never seen is talking: look around the room once.
+                lastSpeakerSearch = t
+                followedTrackID = nil
+                lastTargetPoint = nil
+                pendingSearch = true
+                searchingForSpeaker = true
+            } else if let face = observations.first(where: { $0.trackID == followedTrackID }) ?? nearestFace(observations) {
                 followedTrackID = face.trackID
                 point = face.box.center
             } else if let head = nearestBodyHead(bodies) {
@@ -226,7 +314,7 @@ public final class PerceptionPipeline {
             } else {
                 followedTrackID = nil
             }
-            state = point == nil ? .idle : .tracking
+            state = point == nil ? .idle : (group ? .group : .tracking)
         }
         if let point {
             lastTargetPoint = point

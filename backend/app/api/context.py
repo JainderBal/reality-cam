@@ -12,17 +12,28 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.clips import ClipError, cut_clip
 from app.config import Settings, get_settings
-from app.context import Labeller, RuleLabeller, process_recording
+from app.context import Labeller, RuleLabeller, process_recording, search_text_for
 from app.db import get_session, get_sessionmaker
-from app.models import Moment, MomentPerson, Observation, Person, Recording, Storyline
+from app.models import (
+    Moment,
+    MomentPerson,
+    Observation,
+    Person,
+    Recording,
+    Storyline,
+    StorylineStatus,
+)
 from app.schemas import (
     MomentOut,
     MomentPersonOut,
+    MomentUpdate,
     ObservationsAccepted,
     ObservationsIn,
     ProcessOut,
+    StorylineMerge,
     StorylineOut,
     StorylineRef,
+    StorylineUpdate,
     TranscriptLine,
 )
 
@@ -178,6 +189,7 @@ def _moment_out(session: Session, m: Moment, transcript: bool = False) -> Moment
         labels=m.labels,
         score=m.score,
         labelled_by=m.labelled_by,
+        edited=m.edited,
         people=[_person_out(session, mp.person_id, mp.spoke_seconds) for mp in m.people],
         storylines=[StorylineRef(id=s.id, title=s.title) for s in m.storylines],
         clip_url=f"/moments/{m.id}/clip",
@@ -302,3 +314,75 @@ def person_moments(person_id: uuid.UUID, session: SessionDep) -> list[MomentOut]
         .limit(200)
     )
     return [_moment_out(session, m) for m in moments]
+
+
+# --- corrections -------------------------------------------------------------------
+
+
+@router.patch("/moments/{moment_id}", response_model=MomentOut)
+def update_moment(moment_id: uuid.UUID, body: MomentUpdate, session: SessionDep) -> MomentOut:
+    m = _moment(session, moment_id)
+    changes = body.model_dump(exclude_unset=True)
+    for field in ("title", "summary", "score"):
+        if field in changes and changes[field] is not None:
+            setattr(m, field, changes[field])
+    if body.labels is not None:
+        m.labels = [x.strip().lower() for x in body.labels if x.strip()]
+    if body.storyline_id is not None:
+        target = session.get(Storyline, body.storyline_id)
+        if target is None:
+            raise HTTPException(404, f"storyline {body.storyline_id} not found")
+        m.storylines = [target]
+    elif body.new_storyline_title:
+        target = Storyline(title=body.new_storyline_title, summary=m.summary[:500])
+        session.add(target)
+        m.storylines = [target]
+    m.edited = True
+    session.flush()
+    m.search_text = search_text_for(session, m)
+    session.commit()
+    return _moment_out(session, m, transcript=True)
+
+
+def _storyline(session: Session, storyline_id: uuid.UUID) -> Storyline:
+    s = session.get(Storyline, storyline_id)
+    if s is None:
+        raise HTTPException(404, f"storyline {storyline_id} not found")
+    return s
+
+
+@router.patch("/storylines/{storyline_id}", response_model=StorylineOut)
+def update_storyline(
+    storyline_id: uuid.UUID, body: StorylineUpdate, session: SessionDep
+) -> StorylineOut:
+    s = _storyline(session, storyline_id)
+    if body.title:
+        s.title = body.title
+    if body.summary is not None:
+        s.summary = body.summary
+    if body.status:
+        s.status = StorylineStatus(body.status)
+    session.commit()
+    return _storyline_out(session, s, moments=True)
+
+
+@router.post("/storylines/{storyline_id}/merge", response_model=StorylineOut)
+def merge_storylines(
+    storyline_id: uuid.UUID, body: StorylineMerge, session: SessionDep
+) -> StorylineOut:
+    """Move every moment of this storyline into another, then delete it."""
+    if body.into_id == storyline_id:
+        raise HTTPException(422, "cannot merge a storyline into itself")
+    source = _storyline(session, storyline_id)
+    target = _storyline(session, body.into_id)
+    for m in list(source.moments):
+        m.storylines = [target]
+    if source.summary and source.summary not in target.summary:
+        target.summary = f"{target.summary}\n\n{source.summary}".strip()
+    if source.status == StorylineStatus.open:
+        target.status = StorylineStatus.open
+    session.flush()
+    session.delete(source)
+    session.commit()
+    session.refresh(target)
+    return _storyline_out(session, target, moments=True)

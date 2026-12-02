@@ -211,6 +211,7 @@ class MomentOut(BaseModel):
     labels: list[str]
     score: float
     labelled_by: str | None
+    edited: bool
     people: list[MomentPersonOut]
     storylines: list[StorylineRef]
     clip_url: str
@@ -226,3 +227,33 @@ class StorylineOut(BaseModel):
     people: list[MomentPersonOut]
     moment_count: int
     moments: list[MomentOut] | None = None
+
+
+class SearchHit(BaseModel):
+    moment: MomentOut
+    # Higher is a better text match (0 when searching without words).
+    rank: float
+    # The matching words in context, marked with [ ].
+    snippet: str | None
+
+
+class MomentUpdate(BaseModel):
+    """Corrections to a moment; once edited it is no longer re-labelled."""
+
+    title: str | None = Field(default=None, max_length=300)
+    summary: str | None = None
+    labels: list[str] | None = None
+    score: float | None = Field(default=None, ge=0, le=1)
+    # Move it to this storyline, or to a new storyline with this title.
+    storyline_id: uuid.UUID | None = None
+    new_storyline_title: str | None = Field(default=None, max_length=300)
+
+
+class StorylineUpdate(BaseModel):
+    title: str | None = Field(default=None, max_length=300)
+    summary: str | None = None
+    status: Literal["open", "resolved"] | None = None
+
+
+class StorylineMerge(BaseModel):
+    into_id: uuid.UUID

@@ -212,8 +212,23 @@ final class FrameProcessor: @unchecked Sendable {
     func submit(_ directive: FollowDirective) {
         lock.lock()
         pendingDirective = directive
+        followPersonID = nil  // a new directive replaces "follow person"
         lock.unlock()
     }
+
+    /// Follow a person by their backend ID: whichever face track is
+    /// identified as them; if they aren't visible, search the room first.
+    func followPerson(_ personID: String) {
+        lock.withLock {
+            followPersonID = personID.lowercased()
+            followingTrack = nil
+            searchedForPerson = false
+        }
+    }
+
+    private var followPersonID: String?
+    private var followingTrack: Int?
+    private var searchedForPerson = false
 
     /// Good frames, scrambled frames and faces since the last call, plus the
     /// last gimbal position.
@@ -242,6 +257,30 @@ final class FrameProcessor: @unchecked Sendable {
     var watchMouths = false
     private let mouthDebug = ProcessInfo.processInfo.environment["RC_MOUTH_DEBUG"] == "1"
     private var mouthDebugLast = 0.0
+
+    /// Keep following the person asked for ("follow person <id>") as their
+    /// face track changes. Camera queue only.
+    private func followPersonIfAsked(_ observations: [FaceObservation], _ t: Double) {
+        let (target, track): (String?, Int?) = lock.withLock {
+            guard let target = followPersonID else { return (nil, nil) }
+            let match = observations.first { identities[$0.trackID]?.personID.lowercased() == target }
+            return (target, match?.trackID)
+        }
+        guard let target else { return }
+        if let track, track != followingTrack {
+            followingTrack = track
+            do {
+                try pipeline.setDirective(.track(track))
+                FileHandle.standardError.write(Data("edge-agent: following person \(target) (track \(track))\n".utf8))
+            } catch {
+                FileHandle.standardError.write(Data("edge-agent: \(error)\n".utf8))
+            }
+        } else if track == nil, followingTrack == nil, !searchedForPerson {
+            searchedForPerson = true
+            try? pipeline.setDirective(.find)
+            FileHandle.standardError.write(Data("edge-agent: looking for person \(target)\n".utf8))
+        }
+    }
 
     /// Fingerprint a few faces and ask the backend who they are (async).
     private func identify(_ observations: [FaceObservation], _ faces: [FaceDetection], _ pixels: CVPixelBuffer, _ t: Double) {
@@ -339,6 +378,7 @@ final class FrameProcessor: @unchecked Sendable {
                     identities[o.trackID].map { ($0.personID, $0.name ?? $0.code, o.box) }
                 }
             }
+            followPersonIfAsked(result.observations, t)
             if let context, t - lastPresence >= 2 {
                 lastPresence = t
                 context.send(.presence(known.map(\.id), at: t))
@@ -608,6 +648,16 @@ Thread.detachNewThread {
 if let backend = options.backend.flatMap(URL.init(string:)) {
     let context = ContextClient(baseURL: backend)
     context.log = { log($0) }
+    context.onCommand = { command in
+        let words = command.split(separator: " ").map(String.init)
+        if words.count == 3, words[0] == "follow", words[1] == "person" {
+            processor.followPerson(words[2])
+        } else if command == "recover" {
+            supervisor.recover(reason: "recover_requested")
+        } else {
+            do { processor.submit(try DirectiveParser.parse(command)) } catch { log("\(error)") }
+        }
+    }
     let media = options.record.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
     let title = "Session " + ISO8601DateFormatter().string(from: Date())
     do {

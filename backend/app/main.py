@@ -1,10 +1,11 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api import context, people, recordings, search, sightings
+from app.api import camera, context, people, recordings, search, sightings
 from app.identity import IdentityError
 
 app = FastAPI(title="reality-cam backend", version="0.1.0")
+app.include_router(camera.router)
 app.include_router(people.router)
 app.include_router(recordings.router)
 app.include_router(sightings.router)

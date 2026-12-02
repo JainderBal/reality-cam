@@ -3,6 +3,7 @@
 import logging
 import shutil
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -131,6 +132,7 @@ def add_observations(
         found = set(session.scalars(select(Person.id).where(Person.id.in_(known))))
         if missing := known - found:
             raise HTTPException(422, f"unknown person ids: {sorted(map(str, missing))}")
+    session.get(Recording, recording_id).last_seen_at = datetime.now(UTC)  # still running
     session.add_all(
         Observation(recording_id=recording_id, **o.model_dump()) for o in body.observations
     )

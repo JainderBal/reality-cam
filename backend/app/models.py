@@ -180,6 +180,9 @@ class Recording(Base):
     # Where the edge agent writes this recording's video pieces (index.json +
     # segment-*.mp4); time 0 in observations is the start of these pieces.
     media_dir: Mapped[str | None] = mapped_column(String(1000))
+    # Last time the edge agent was heard from (observations, command polls);
+    # a recording is live if it hasn't ended and this is recent.
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _now_column()
 
 
@@ -297,3 +300,18 @@ class MomentStoryline(Base):
     storyline_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("storylines.id", ondelete="CASCADE"), primary_key=True, index=True
     )
+
+
+class CameraCommand(Base):
+    """A directive for a live recording's camera (follow, wide, ...), picked
+    up by its edge agent."""
+
+    __tablename__ = "camera_commands"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    recording_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("recordings.id", ondelete="CASCADE"), index=True
+    )
+    command: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = _now_column()
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

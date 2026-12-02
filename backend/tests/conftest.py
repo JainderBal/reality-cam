@@ -68,7 +68,8 @@ def session_factory(engine: Engine) -> Iterator[sessionmaker[Session]]:
         conn.execute(
             text(
                 "TRUNCATE embeddings, reference_samples, recognition_profiles, people, "
-                "moment_storylines, moment_people, moments, storylines, observations, "
+                "camera_commands, moment_storylines, moment_people, moments, storylines, "
+                "observations, "
                 "recordings, shows RESTART IDENTITY CASCADE"
             )
         )

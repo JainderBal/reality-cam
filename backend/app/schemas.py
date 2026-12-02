@@ -128,3 +128,25 @@ class RecordingOut(BaseModel):
     device: str | None
     started_at: datetime
     ended_at: datetime | None
+
+
+class SightingIn(BaseModel):
+    kind: BiometricKind = BiometricKind.face
+    model_version: str = Field(min_length=1, max_length=100)
+    vector: list[float] = Field(min_length=1, max_length=4096)
+    # Small JPEG of the face, base64-encoded (kept so a human can name them).
+    face_jpeg_base64: str | None = Field(default=None, max_length=2_000_000)
+
+
+class SightingOut(BaseModel):
+    status: Literal["known", "uncertain", "new"]
+    person_id: uuid.UUID
+    code: str
+    display_name: str | None
+    distance: float | None
+    learned: bool
+
+
+class FaceOut(BaseModel):
+    sample_id: uuid.UUID
+    url: str

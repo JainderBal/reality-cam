@@ -48,7 +48,15 @@ swift run edge-agent --gimbal pocket3 --seconds 0   # follow on the real gimbal;
 swift run edge-agent --speech --backend http://127.0.0.1:8000
                                      # + live transcript: one "speech" line per sentence,
                                      # with word timings and who said it
+swift run edge-agent --speech --record ../data/rec --keep-minutes 0 --backend http://127.0.0.1:8000
+                                     # + moments, storylines and clips in the backend:
+                                     # /recordings/{id}/moments, /storylines, /moments/{id}/clip
 ```
+
+Moments are labelled by Claude through the Claude Code CLI (`claude -p`,
+your Claude subscription; run `claude auth login` once if it says the login
+expired), or through the API if `RC_ANTHROPIC_API_KEY` is set, otherwise by
+simple rules. Clips need `ffmpeg` (`brew install ffmpeg`).
 
 The first camera run asks for camera access; grant it to your terminal app
 (System Settings > Privacy & Security > Camera).
@@ -93,7 +101,9 @@ full hardware checklist.
 - [x] Speech: on-device transcript (Apple Speech, Pocket 3 microphone), one
       line per sentence with word timings, credited to whoever's lips were
       moving, or to the only person on screen (`--speech`)
-- [ ] Voice-based speaker ID, sound events, audio in recorded clips
-- [ ] Context engine, moments, storylines
+- [x] Audio in recorded pieces (with `--speech --record`)
+- [x] Context engine: moments (conversations), live labels from Claude,
+      storylines across clips, recordings and days, clips cut with sound
+- [ ] Voice-based speaker ID, sound events
 - [ ] Retention manager
 - [ ] MCP server, review app, editor export

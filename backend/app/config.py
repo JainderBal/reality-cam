@@ -19,6 +19,14 @@ class Settings(BaseSettings):
     match_min_margin: float = 0.05
     match_candidates: int = 5
 
+    # Where face pictures (reference samples) are stored.
+    media_dir: str = "data/media"
+    # Learning from sightings: add a known person's new sample only if it is
+    # this different from what's stored (new angle/lighting) and they have
+    # fewer than `max_samples_per_person` samples for that model.
+    learn_min_distance: float = 0.05
+    max_samples_per_person: int = 30
+
 
 @lru_cache
 def get_settings() -> Settings:

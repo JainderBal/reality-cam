@@ -81,7 +81,9 @@ full hardware checklist.
 - [x] Recovers a stalled camera automatically (software unplug/replug)
 - [x] Room-aware framing: door watch, follow, seated, groups, learned seats,
       saved positions (`save` / `goto` / `room` / `find`)
-- [ ] 24/7 soak test (how long the Pocket 3 runs; stalls and recoveries)
+- [x] Person IDs: unknown faces become unnamed people automatically; name or
+      merge them any time at `http://127.0.0.1:8000/review`
+      (`edge-agent --backend http://127.0.0.1:8000`)
 - [ ] Field-of-view calibration
 - [x] Recorder: 10-second MP4 pieces, rolling buffer, index (`--record DIR`)
 - [ ] Low-res proxy copy

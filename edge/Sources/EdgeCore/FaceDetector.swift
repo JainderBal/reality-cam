@@ -22,7 +22,8 @@ public final class FaceDetector {
                 let b = face.boundingBox
                 return FaceDetection(
                     box: .fromVision(x: b.minX, y: b.minY, width: b.width, height: b.height),
-                    confidence: Double(face.confidence))
+                    confidence: Double(face.confidence),
+                    yaw: face.yaw.map { $0.doubleValue * 180 / .pi })
             }
             .sorted { $0.box.area > $1.box.area }
         let bodies = (bodyRequest.results ?? []).map { body in

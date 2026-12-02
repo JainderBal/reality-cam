@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     context_model: str = "claude-opus-5-5"
     context_effort: str = "low"
     claude_cli: str = "claude"
+    # Long-lived login for the CLI (from `claude setup-token`); without it
+    # the CLI uses whatever it is signed in with.
+    claude_code_oauth_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("CLAUDE_CODE_OAUTH_TOKEN", "RC_CLAUDE_CODE_OAUTH_TOKEN"),
+    )
 
 
 @lru_cache

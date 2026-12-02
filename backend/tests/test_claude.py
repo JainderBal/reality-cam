@@ -43,8 +43,8 @@ ANSWER = {
 def cli_reply(payload: dict) -> SimpleNamespace:
     calls = []
 
-    def runner(cmd, prompt, timeout):
-        calls.append((cmd, prompt))
+    def runner(cmd, prompt, timeout, env):
+        calls.append((cmd, prompt, env))
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
     return SimpleNamespace(runner=runner, calls=calls)
@@ -62,7 +62,7 @@ def test_cli_labels_and_continues_the_storyline():
     assert labels.storyline.summary.startswith("Jainder builds")
     assert labels.labelled_by is None
 
-    cmd, prompt = fake.calls[0]
+    cmd, prompt, _ = fake.calls[0]
     assert cmd[:2] == ["claude", "-p"]
     assert cmd[cmd.index("--tools") + 1] == ""  # no tools
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == SCHEMA
@@ -87,7 +87,7 @@ def test_cli_failure_falls_back_to_rules():
     assert labels.labelled_by == "rules"
     assert labels.title == "The camera finally follows me"
 
-    def times_out(cmd, prompt, timeout):
+    def times_out(cmd, prompt, timeout, env):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     assert ClaudeCliLabeller(runner=times_out).label(context()).labelled_by == "rules"
@@ -149,3 +149,9 @@ def test_prompt_is_plain_json():
     text = describe(context())
     data = json.loads(text.split("\n", 1)[1])
     assert data["storylines"][0]["id"] == str(STORY)
+
+
+def test_cli_gets_the_long_lived_token():
+    fake = cli_reply({"is_error": False, "structured_output": ANSWER})
+    ClaudeCliLabeller(runner=fake.runner, oauth_token="tok").label(context())
+    assert fake.calls[0][2]["CLAUDE_CODE_OAUTH_TOKEN"] == "tok"

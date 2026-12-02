@@ -51,7 +51,10 @@ def get_labeller(settings: SettingsDep) -> Labeller:
         from app.claude import ClaudeCliLabeller
 
         return ClaudeCliLabeller(
-            settings.context_model, settings.claude_cli, effort=settings.context_effort
+            settings.context_model,
+            settings.claude_cli,
+            effort=settings.context_effort,
+            oauth_token=settings.claude_code_oauth_token,
         )
     return RuleLabeller()
 

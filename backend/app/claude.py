@@ -80,17 +80,19 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
-Runner = Callable[[list[str], str, float], subprocess.CompletedProcess]
+Runner = Callable[[list[str], str, float, dict[str, str]], subprocess.CompletedProcess]
 
 
-def _run(cmd: list[str], prompt: str, timeout: float) -> subprocess.CompletedProcess:
+def _run(
+    cmd: list[str], prompt: str, timeout: float, env: dict[str, str]
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
         input=prompt,
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=os.environ.copy(),
+        env=env,
         cwd="/tmp",
     )
 
@@ -115,6 +117,7 @@ class ClaudeCliLabeller:
         timeout: float = 120,
         effort: str = "low",
         runner: Runner = _run,
+        oauth_token: str | None = None,
     ):
         self.model = model
         self.name = f"claude-cli:{model}"
@@ -122,6 +125,7 @@ class ClaudeCliLabeller:
         self.timeout = timeout
         self.effort = effort
         self.runner = runner
+        self.oauth_token = oauth_token
 
     def command(self) -> list[str]:
         return [
@@ -147,7 +151,10 @@ class ClaudeCliLabeller:
 
     def label(self, context: MomentContext) -> Labels:
         try:
-            done = self.runner(self.command(), describe(context), self.timeout)
+            env = os.environ.copy()
+            if self.oauth_token:
+                env["CLAUDE_CODE_OAUTH_TOKEN"] = self.oauth_token
+            done = self.runner(self.command(), describe(context), self.timeout, env)
             reply = json.loads(done.stdout)
             if reply.get("is_error") or "structured_output" not in reply:
                 raise RuntimeError(str(reply.get("result") or done.stderr)[:300])

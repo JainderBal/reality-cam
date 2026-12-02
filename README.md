@@ -91,8 +91,8 @@ full hardware checklist.
 - [x] Recorder: 10-second MP4 pieces, rolling buffer, index (`--record DIR`)
 - [ ] Low-res proxy copy
 - [x] Speech: on-device transcript (Apple Speech, Pocket 3 microphone), one
-      line per sentence with word timings, credited to the person on screen
-      when exactly one is visible (`--speech`)
+      line per sentence with word timings, credited to whoever's lips were
+      moving, or to the only person on screen (`--speech`)
 - [ ] Voice-based speaker ID, sound events, audio in recorded clips
 - [ ] Context engine, moments, storylines
 - [ ] Retention manager

@@ -10,20 +10,26 @@ public struct Segment: Codable, Equatable, Sendable {
     public var duration: Double
 }
 
-/// Records frames into fixed-length MP4 pieces (H.264, hardware encoded)
-/// and keeps a rolling buffer: pieces older than `keepSeconds` are deleted
-/// unless marked kept. An `index.json` lists the pieces on disk.
+/// Records frames (and optionally microphone audio) into fixed-length MP4
+/// pieces (H.264 + AAC, hardware encoded) and keeps a rolling buffer: pieces
+/// older than `keepSeconds` are deleted. An `index.json` lists the pieces on
+/// disk.
 ///
-/// Not thread-safe: call from one queue (the camera's).
-public final class SegmentRecorder {
+/// Video and audio may arrive on different queues; both use session seconds
+/// from the same `SessionClock`, so they line up.
+public final class SegmentRecorder: @unchecked Sendable {
     public let directory: URL
     public let segmentSeconds: Double
     /// Delete pieces that ended more than this long ago (nil = keep all).
     public var keepSeconds: Double?
     public private(set) var segments: [Segment] = []
 
+    /// Add an audio track (set before the first frame).
+    public var recordsAudio = false
+    private let lock = NSLock()
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
+    private var audioInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var current: (file: String, start: Double)?
     private var size: (width: Int, height: Int)?
@@ -39,6 +45,8 @@ public final class SegmentRecorder {
 
     /// Add a frame taken `t` seconds after the recording started.
     public func append(_ pixels: CVPixelBuffer, at t: Double) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let frameSize = (CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels))
         let sizeChanged = size.map { $0 != frameSize } ?? false
         if let current, t - current.start >= segmentSeconds || sizeChanged { try finishSegment(endingAt: t) }
@@ -51,8 +59,29 @@ public final class SegmentRecorder {
         lastTime = t
     }
 
+    /// Add microphone audio whose first sample is `t` seconds after the
+    /// recording started. Audio before the open piece began is dropped (it is
+    /// at most one buffer, ~10 ms, at each piece boundary).
+    public func appendAudio(_ sample: CMSampleBuffer, at t: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let audioInput, let current, t >= current.start, audioInput.isReadyForMoreMediaData else { return }
+        var timing = CMSampleTimingInfo(
+            duration: CMSampleBufferGetDuration(sample),
+            presentationTimeStamp: CMTime(seconds: t - current.start, preferredTimescale: 48000),
+            decodeTimeStamp: .invalid)
+        var retimed: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(
+            allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleBufferOut: &retimed) == noErr, let retimed
+        else { return }
+        audioInput.append(retimed)
+    }
+
     /// Finish the open piece (call when stopping).
     public func finish() throws {
+        lock.lock()
+        defer { lock.unlock() }
         try finishSegment(endingAt: lastTime + 1.0 / 30)
     }
 
@@ -71,9 +100,22 @@ public final class SegmentRecorder {
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
         guard writer.canAdd(input) else { throw CocoaError(.fileWriteUnknown) }
         writer.add(input)
+        var audioInput: AVAssetWriterInput?
+        if recordsAudio {
+            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000,
+            ])
+            audio.expectsMediaDataInRealTime = true
+            guard writer.canAdd(audio) else { throw CocoaError(.fileWriteUnknown) }
+            writer.add(audio)
+            audioInput = audio
+        }
         guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
-        (self.writer, self.input, self.adaptor) = (writer, input, adaptor)
+        (self.writer, self.input, self.adaptor, self.audioInput) = (writer, input, adaptor, audioInput)
         current = (file, t)
         size = (width, height)
     }
@@ -81,6 +123,7 @@ public final class SegmentRecorder {
     private func finishSegment(endingAt t: Double) throws {
         guard let writer, let input, let current else { return }
         input.markAsFinished()
+        audioInput?.markAsFinished()
         // End the piece's timeline exactly at the boundary, so its duration
         // matches the index (not just the last frame's timestamp).
         writer.endSession(atSourceTime: CMTime(seconds: t - current.start, preferredTimescale: 600))
@@ -89,7 +132,7 @@ public final class SegmentRecorder {
         done.wait()
         if writer.status == .failed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         segments.append(Segment(file: current.file, start: current.start, duration: t - current.start))
-        (self.writer, self.input, self.adaptor, self.current) = (nil, nil, nil, nil)
+        (self.writer, self.input, self.adaptor, self.audioInput, self.current) = (nil, nil, nil, nil, nil)
         try pruneOld(now: t)
         try writeIndex()
     }

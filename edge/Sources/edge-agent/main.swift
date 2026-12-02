@@ -513,7 +513,17 @@ var transcriber: LiveTranscriber?
 if options.speech {
     guard await LiveTranscriber.requestAccess() else { fail(SpeechError.notAuthorized.description) }
     do {
-        transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock) { utterance in
+        // Record the microphone into the video pieces too, so clips have sound.
+        let recorder = processor.recorder
+        recorder?.recordsAudio = true
+        let clock = processor.clock
+        var recordAudio: LiveTranscriber.AudioHandler?
+        if let recorder {
+            recordAudio = { @Sendable (sample: CMSampleBuffer) in
+                recorder.appendAudio(sample, at: clock.seconds(CMSampleBufferGetPresentationTimeStamp(sample)))
+            }
+        }
+        transcriber = try LiveTranscriber(microphone: options.mic, clock: processor.clock, onAudio: recordAudio) { utterance in
             var u = utterance
             (u.speaker, u.speakerBasis) = processor.speaker(from: u.t, to: u.t + u.duration)
             out.emit(u)

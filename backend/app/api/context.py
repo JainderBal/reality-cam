@@ -13,7 +13,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.clips import ClipError, cut_clip
 from app.config import Settings, get_settings
-from app.context import Labeller, RuleLabeller, process_recording, search_text_for
+from app.context import (
+    Labeller,
+    RuleLabeller,
+    drop_empty_storylines,
+    process_recording,
+    search_text_for,
+)
 from app.db import get_session, get_sessionmaker
 from app.models import (
     Moment,
@@ -330,6 +336,7 @@ def update_moment(moment_id: uuid.UUID, body: MomentUpdate, session: SessionDep)
             setattr(m, field, changes[field])
     if body.labels is not None:
         m.labels = [x.strip().lower() for x in body.labels if x.strip()]
+    previous = list(m.storylines)
     if body.storyline_id is not None:
         target = session.get(Storyline, body.storyline_id)
         if target is None:
@@ -341,6 +348,7 @@ def update_moment(moment_id: uuid.UUID, body: MomentUpdate, session: SessionDep)
         m.storylines = [target]
     m.edited = True
     session.flush()
+    drop_empty_storylines(session, [s for s in previous if s not in m.storylines])
     m.search_text = search_text_for(session, m)
     session.commit()
     return _moment_out(session, m, transcript=True)

@@ -269,3 +269,59 @@ def test_a_busy_engine_is_skipped_but_final_waits(client, session_factory):
     with session_factory() as s:
         done = process_recording(s, uuid.UUID(rec), RuleLabeller(), Settings(), final=True)
     assert (done.opened, len(done.closed)) == (1, 1)
+
+
+class SwitchingModel:
+    """First labels a moment into a new storyline, then into an existing one
+    (what Claude did live while a moment was still open)."""
+
+    name = "switching-model"
+
+    def __init__(self, existing_id):
+        self.existing_id = existing_id
+        self.calls = 0
+
+    def label(self, context: MomentContext) -> Labels:
+        self.calls += 1
+        choice = (
+            StorylineChoice(new_title="Stray greeting")
+            if self.calls == 1
+            else StorylineChoice(existing_id=self.existing_id)
+        )
+        return Labels(title="t", summary="s", labels=[], score=0.1, storyline=choice)
+
+
+def test_a_storyline_left_empty_by_relabelling_is_removed(client, session):
+    earlier = new_recording(client)
+    say(client, earlier, 1, "The camera project")
+    client.post(f"/recordings/{earlier}/process?final=true")
+    [main] = session.query(Storyline).all()
+
+    rec = uuid.UUID(new_recording(client))
+    model = SwitchingModel(main.id)
+    from app.models import Observation
+
+    session.add(Observation(recording_id=rec, t=1, duration=1, kind="speech", text="Hi", data={}))
+    session.commit()
+    process_recording(session, rec, model, Settings())  # open: new "Stray greeting"
+    assert {s.title for s in session.query(Storyline).all()} == {main.title, "Stray greeting"}
+    session.add(
+        Observation(recording_id=rec, t=30, duration=1, kind="speech", text="More", data={})
+    )
+    session.commit()
+    process_recording(session, rec, model, Settings())  # re-labelled into the main one
+    session.expire_all()
+    assert [s.title for s in session.query(Storyline).all()] == [main.title]
+
+
+def test_moving_a_moment_removes_the_storyline_it_leaves_empty(client):
+    jai = create_person(client, "Jainder")["id"]
+    mia = create_person(client, "Mia")["id"]
+    rec = new_recording(client)
+    say(client, rec, 1, "Mine", jai)
+    say(client, rec, 60, "Hers", mia)
+    client.post(f"/recordings/{rec}/process?final=true")
+    a, b = client.get("/storylines").json()
+    moment = client.get(f"/storylines/{b['id']}").json()["moments"][0]
+    client.patch(f"/moments/{moment['id']}", json={"storyline_id": a["id"]})
+    assert [s["id"] for s in client.get("/storylines").json()] == [a["id"]]

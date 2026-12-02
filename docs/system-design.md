@@ -192,3 +192,21 @@ A thin layer over the backend API (our own endpoints, no screen control):
   reconnecting the mic. One transmitter per person gives a track per
   person, which makes "who is speaking" nearly free.
 - **One small server per camera**, all connecting to one main server.
+
+## Person IDs as built (PR #10)
+
+- Nobody is registered up front. The edge agent fingerprints roughly
+  frontal faces (|yaw| <= 20°) and sends `POST /sightings` with the
+  fingerprint and a small face JPEG. Unknown faces become new unnamed people;
+  known faces get the same ID every time; new angles are learned up to 30
+  samples per person.
+- `/review` shows each person's faces; a human names them or merges two
+  that are the same person, at any time.
+- Fingerprint: Apple Vision feature print of a square face crop
+  (`vision-featureprint-face-crop-v1`). Measured on real frames: same
+  person facing the camera 0.08-0.20 apart, the same person side-on ~0.5
+  (like a different person). A dedicated face model (e.g. AuraFace) is the
+  planned upgrade; embeddings are tagged by model version so it can be
+  swapped. Different people looking alike has not been measured yet.
+- Auto-created people carry a placeholder consent note: fine for a demo,
+  real consent is needed before production.

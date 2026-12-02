@@ -226,3 +226,101 @@ private func roomPipeline(start: PTZ = PTZ(pan: 180, tilt: 0, zoom: 100)) throws
         #expect(pipeline.directive == .auto)
     }
 }
+
+@Suite struct OneSweepTests {
+    @Test func oneSweepCoversTheWholeRangeThenFinishes() throws {
+        let follower = SmoothFollower()
+        var aim = PTZ(pan: 100)
+        for i in 0..<15 {
+            _ = follower.update(at: Double(i) / 30, target: FramePoint(x: 0.5, y: 0.38), current: aim, limits: .pocket3)
+            aim = follower.aim ?? aim
+        }
+        var lowest = aim.pan, highest = aim.pan
+        var finishedAt: Double?
+        for i in 0..<1500 {
+            let t = 0.5 + Double(i) / 30
+            _ = follower.update(at: t, target: nil, current: aim, limits: .pocket3)
+            aim = follower.aim ?? aim
+            lowest = min(lowest, aim.pan)
+            highest = max(highest, aim.pan)
+            if finishedAt == nil, follower.searchFinished { finishedAt = t }
+        }
+        #expect(highest >= 214)  // reached the right end...
+        #expect(lowest <= -34)   // ...and the left end
+        #expect(follower.searchFinished)
+        #expect(!follower.isSearching)
+        #expect(try #require(finishedAt) < 15)
+        #expect(abs(follower.velocity.pan) < 1)  // stopped, not sweeping forever
+    }
+
+    /// Person stands at `pan`; returns faces as seen from the camera.
+    private func person(at pan: Double, seenFrom camera: PTZ) -> [FaceDetection] {
+        let x = 0.5 + (pan - camera.pan) / 72
+        guard (0...1).contains(x) else { return [] }
+        return [FaceDetection(box: NormRect(x: x - 0.05, y: 0.33, width: 0.1, height: 0.1), confidence: 0.9)]
+    }
+
+    private func setUp(door: PTZ) throws -> (PerceptionPipeline, SimulatedGimbal) {
+        let gimbal = SimulatedGimbal(start: PTZ(pan: door.pan, tilt: 0, zoom: 100))
+        let memory = try RoomMemory(url: nil)
+        try memory.setPreset("door", to: door)
+        let pipeline = PerceptionPipeline(gimbal: gimbal, gimbalInterval: 0, smooth: SmoothFollower())
+        pipeline.memory = memory
+        try pipeline.setDirective(.room(home: "door"))
+        return (pipeline, gimbal)
+    }
+
+    @Test func leavingByTheDoorSweepsAwayFromIt() throws {
+        let door = PTZ(pan: 200, tilt: 0, zoom: 100)
+        let (pipeline, gimbal) = try setUp(door: door)
+        // Someone near the door (pan 190), then gone through it.
+        for i in 0..<60 { _ = try pipeline.process(person(at: 190, seenFrom: try gimbal.position()), at: Double(i) / 30) }
+        let lostAt = try gimbal.position().pan
+        var firstSweepMove: Double?
+        for i in 0..<120 {
+            let r = try pipeline.process([], at: 2 + Double(i) / 30)
+            if r.status?.state == .searching || pipeline.smooth?.isSearching == true, firstSweepMove == nil,
+               let move = r.gimbalMove, abs(move.pan - lostAt) > 2
+            {
+                firstSweepMove = move.pan - lostAt
+            }
+        }
+        // Lost at ~190, door at 200: the rest of the room is to the left.
+        #expect(try #require(firstSweepMove) < 0)
+    }
+
+    @Test func findsSomeoneElseInsteadOfWatchingTheDoor() throws {
+        let door = PTZ(pan: 200, tilt: 0, zoom: 100)
+        let (pipeline, gimbal) = try setUp(door: door)
+        for i in 0..<60 { _ = try pipeline.process(person(at: 190, seenFrom: try gimbal.position()), at: Double(i) / 30) }
+        // The person leaves; someone else is sitting at pan 40.
+        var states: [FollowState] = []
+        for i in 0..<900 {
+            let r = try pipeline.process(person(at: 40, seenFrom: try gimbal.position()), at: 2 + Double(i) / 30)
+            if let s = r.status?.state { states.append(s) }
+        }
+        #expect(states.contains(.searching))
+        #expect(!states.contains(.watching))
+        #expect(abs(try gimbal.position().pan - 40) < 8)
+    }
+
+    @Test func emptyRoomGoesToTheDoorOnlyAfterTheFullSweep() throws {
+        let door = PTZ(pan: 200, tilt: 0, zoom: 100)
+        let (pipeline, gimbal) = try setUp(door: door)
+        // Someone visible from the door position (it sees ~164-236°), away from the door.
+        for i in 0..<60 { _ = try pipeline.process(person(at: 170, seenFrom: try gimbal.position()), at: Double(i) / 30) }
+        #expect(!pipeline.atHome)
+        var watchingAt: Double?
+        var sawLeftEnd = false
+        for i in 0..<1500 {
+            let t = 2 + Double(i) / 30
+            let r = try pipeline.process([], at: t)
+            if try gimbal.position().pan <= -30 { sawLeftEnd = true }
+            if watchingAt == nil, r.status?.state == .watching { watchingAt = t }
+        }
+        #expect(sawLeftEnd)  // checked the whole room first
+        #expect(watchingAt != nil)
+        #expect(try gimbal.position() == door)
+        #expect(pipeline.atHome)
+    }
+}

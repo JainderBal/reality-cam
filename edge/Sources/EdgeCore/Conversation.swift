@@ -69,13 +69,15 @@ public struct ConversationFocus: Sendable {
         /// ...and the camera stays at least this long on a speaker.
         public var minimumDwell = 2.0
         /// People whose faces span at most this fraction of the frame width are
-        /// framed together.
+        /// framed together; once framed together they stay so until they
+        /// span more than `groupBreak` (so the framing doesn't flicker).
         public var groupFit = 0.6
+        public var groupBreak = 0.8
         /// How far a group's framing leans towards the speaker (0 = centre).
         public var speakerLean = 0.3
         /// Speech with every visible mouth still for this long means the
         /// speaker is off camera.
-        public var offScreenAfter = 2.0
+        public var offScreenAfter = 1.5
 
         public init() {}
     }
@@ -96,6 +98,7 @@ public struct ConversationFocus: Sendable {
     private var speakerSince: Double?
     private var candidate: (id: Int, since: Double)?
     private var stillSince: Double?
+    private var grouped = false
 
     public init(config: Config = Config()) {
         self.config = config
@@ -106,36 +109,47 @@ public struct ConversationFocus: Sendable {
         speakerSince = nil
         candidate = nil
         stillSince = nil
+        grouped = false
     }
 
-    /// `current` is the face the camera follows now, if any.
-    public mutating func decide(_ faces: [FaceObservation], cues: ConversationCues, current: Int?, at t: Double) -> Decision {
+    /// `faces` are visible now; `present` are people seen moments ago who
+    /// are probably still there (where they'd be in the frame now, possibly
+    /// outside it). `current` is the face the camera follows now, if any.
+    public mutating func decide(
+        _ faces: [FaceObservation], present: [FaceObservation] = [], cues: ConversationCues, current: Int?,
+        at t: Double
+    ) -> Decision {
         let visible = Set(faces.map(\.trackID))
         updateSpeaker(faces, cues, visible, t)
 
-        // Speech, but every visible mouth we can read is still: off camera.
+        // Speech, but nobody on screen is moving their lips: off camera. A
+        // frame where a face isn't detected or its lips can't be read pauses
+        // this judgement rather than restarting it (detectors drop faces often).
         let readable = faces.compactMap { cues.talking[$0.trackID] }
-        if cues.speechActive, !faces.isEmpty, readable.count == faces.count,
-           readable.allSatisfy({ $0 < config.still })
-        {
+        if !cues.speechActive || readable.contains(where: { $0 >= config.still }) {
+            stillSince = nil
+        } else if readable.count == faces.count {
             stillSince = stillSince ?? t
             if t - stillSince! >= config.offScreenAfter { return .offScreenSpeaker }
-        } else {
-            stillSince = nil
         }
 
         guard !faces.isEmpty else { return .nobody }
-        if faces.count == 1 { return .follow(faces[0].trackID) }
+        let everyone = faces + present
+        if everyone.count == 1 {
+            grouped = false
+            return .follow(faces[0].trackID)
+        }
 
-        let left = faces.map(\.box.x).min()!
-        let right = faces.map { $0.box.x + $0.box.width }.max()!
+        let left = everyone.map(\.box.x).min()!
+        let right = everyone.map { $0.box.x + $0.box.width }.max()!
         let visibleSpeaker = speaker.flatMap { id in faces.first { $0.trackID == id } }
-        if right - left <= config.groupFit {
+        grouped = right - left <= (grouped ? config.groupBreak : config.groupFit)
+        if grouped {
             var x = (left + right) / 2
             if let s = visibleSpeaker {
                 x += config.speakerLean * (s.box.center.x - x)
             }
-            let y = faces.map(\.box.center.y).reduce(0, +) / Double(faces.count)
+            let y = everyone.map(\.box.center.y).reduce(0, +) / Double(everyone.count)
             return .group(FramePoint(x: x, y: y), speaker: visibleSpeaker?.trackID)
         }
         if let s = visibleSpeaker { return .follow(s.trackID) }
@@ -175,24 +189,45 @@ public struct PeopleMemory: Sendable {
     public var keepSeconds = 120.0
     /// Two positions closer than this (degrees) are the same person.
     public var samePlace = 12.0
-    private var places: [Int: (pan: Double, tilt: Double, t: Double)] = [:]
+    private var places: [Int: (pan: Double, tilt: Double, width: Double, t: Double)] = [:]
 
     public init() {}
 
-    public mutating func saw(trackID: Int, pan: Double, tilt: Double, at t: Double) {
-        places[trackID] = (pan, tilt, t)
+    /// `width`: the face's width in degrees.
+    public mutating func saw(trackID: Int, pan: Double, tilt: Double, width: Double = 4, at t: Double) {
+        places[trackID] = (pan, tilt, width, t)
         places = places.filter { t - $0.value.t <= keepSeconds }
     }
 
-    /// The most recently seen person who isn't on screen now (not one of the
-    /// visible tracks, and not where a visible face is).
-    public func lastOffScreen(visible: [Int: (pan: Double, tilt: Double)]) -> (pan: Double, tilt: Double)? {
+    /// People seen in the last `within` seconds but not visible now (and not
+    /// where a visible face is): still in the room, just missed by the
+    /// detector or just outside the frame.
+    public func recentlyPresent(visible: [Int: (pan: Double, tilt: Double)], within: Double, at t: Double)
+        -> [(trackID: Int, pan: Double, tilt: Double, width: Double)]
+    {
+        places
+            .filter { id, p in
+                t - p.t <= within && visible[id] == nil
+                    && !visible.values.contains { abs($0.pan - p.pan) < samePlace && abs($0.tilt - p.tilt) < samePlace }
+            }
+            .map { (trackID: $0.key, pan: $0.value.pan, tilt: $0.value.tilt, width: $0.value.width) }
+            .sorted { $0.trackID < $1.trackID }
+    }
+
+    /// The most recently seen person who isn't on screen now: not one of the
+    /// visible tracks, not where a visible face is, and (if `aim` is given)
+    /// outside the current view, since a face inside it that the detector
+    /// missed for a moment is still on screen.
+    public func lastOffScreen(visible: [Int: (pan: Double, tilt: Double)], aim: Double? = nil, halfView: Double = 36)
+        -> (pan: Double, tilt: Double)?
+    {
         places
             .filter { id, p in
                 visible[id] == nil
                     && !visible.values.contains { abs($0.pan - p.pan) < samePlace && abs($0.tilt - p.tilt) < samePlace }
+                    && aim.map { abs(p.pan - $0) > halfView * 0.9 } ?? true
             }
             .max { $0.value.t < $1.value.t }
-            .map { ($0.value.pan, $0.value.tilt) }
+            .map { (pan: $0.value.pan, tilt: $0.value.tilt) }
     }
 }

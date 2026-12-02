@@ -117,22 +117,98 @@ private let still = 0.002
     }
 }
 
-@Suite struct PipelineConversationTests {
-    @Test func autoModeTurnsBackToSomeoneTalkingOffCamera() throws {
-        let gimbal = SimulatedGimbal(start: PTZ(pan: 180, tilt: 0, zoom: 100))
+/// Two people in a room, rendered into frames from the (laggy) gimbal's aim,
+/// like the live failure: the camera starts on the friend, whose face the
+/// detector keeps missing, while Jainder talks.
+@Suite struct TwoPersonRoomTests {
+    struct Person {
+        var pan: Double
+        /// Talking at time t?
+        var talking: (Double) -> Bool
+        /// Detected on frame i?
+        var detected: (Int) -> Bool = { _ in true }
+    }
+
+    /// Returns, for the last `judge` seconds, the fraction of frames in which
+    /// each person was inside the frame, and the last follow state.
+    func run(_ people: [Person], cues: Bool, seconds: Double = 10, judge: Double = 3, startPan: Double? = nil,
+             trace: Bool = false) throws
+        -> (inFrame: [Double], state: FollowState?)
+    {
+        let gimbal = LaggyGimbal(start: PTZ(pan: startPan ?? people[1].pan, tilt: 0), latency: 0.15)
         let pipeline = PerceptionPipeline(gimbal: gimbal, directive: .auto, smooth: SmoothFollower())
-        // Person 2 is seen at the right edge (pan ~205), then the camera only sees person 1.
-        let both = [FaceDetection(box: NormRect(x: 0.45, y: 0.3, width: 0.1, height: 0.15), confidence: 1),
-                    FaceDetection(box: NormRect(x: 0.8, y: 0.3, width: 0.1, height: 0.15), confidence: 1)]
-        for i in 0..<5 { _ = try pipeline.process(both, at: Double(i) / 30) }
-        let one = [both[0]]
-        let before = try gimbal.position().pan
-        var t = 5.0 / 30
-        // Speech heard, but person 1's lips are still: for 3 s.
-        for _ in 0..<90 {
-            t += 1.0 / 30
-            _ = try pipeline.process(one, cues: ConversationCues(talking: [1: still], speechActive: true), at: t)
+        let fov = 72.0
+        var mouths = MouthActivity()
+        var trackOf: [Int: Int] = [:]  // person index -> last track ID
+        var seen = [Int](repeating: 0, count: people.count)
+        var judged = 0
+        var state: FollowState?
+        let frames = Int(seconds * 30)
+        for i in 0..<frames {
+            let t = Double(i) / 30
+            gimbal.step(1.0 / 30)
+            let aim = try gimbal.position().pan
+            var detections: [FaceDetection] = []
+            var who: [Int] = []
+            for (p, person) in people.enumerated() {
+                let x = 0.5 + (person.pan - aim) / fov
+                if x > 0.04, x < 0.96, person.detected(i) {
+                    detections.append(FaceDetection(box: NormRect(x: x - 0.04, y: 0.3, width: 0.08, height: 0.12), confidence: 1))
+                    who.append(p)
+                }
+            }
+            let c = ConversationCues(talking: mouths.movements(at: t), speechActive: people.contains { $0.talking(t) })
+            let result = try pipeline.process(detections, cues: cues ? c : nil, at: t)
+            if let s = result.status?.state { state = s }
+            if trace, i % 15 == 0 {
+                print(String(format: "t=%.1f aim=%.1f faces=%d state=%@ speaker=%@", t, aim, detections.count,
+                             "\(state.map { "\($0)" } ?? "-")", "\(pipeline.focus.speaker.map { "\($0)" } ?? "-")"))
+            }
+            for (o, p) in zip(result.observations, who) {
+                trackOf[p] = o.trackID
+                let open = people[p].talking(t) ? [0.02, 0.05, 0.06, 0.03][i % 4] : 0.016 + (i % 2 == 0 ? 0.001 : -0.001)
+                mouths.record(trackID: o.trackID, openness: open, at: t)
+            }
+            if t >= seconds - judge {
+                judged += 1
+                for (p, person) in people.enumerated() where abs(person.pan - aim) < fov / 2 - 3 { seen[p] += 1 }
+            }
         }
-        #expect(try gimbal.position().pan > before + 5)  // turned right, towards person 2
+        return (seen.map { Double($0) / Double(judged) }, state)
+    }
+
+    let jainder = Person(pan: 170, talking: { _ in true })
+    let flakyFriend = Person(pan: 200, talking: { _ in false }, detected: { $0 % 15 >= 6 })  // missed 6 of every 15 frames
+
+    @Test func framesBothWhenTheyFitEvenWithAFlakyDetector() throws {
+        let r = try run([jainder, flakyFriend], cues: true)
+        #expect(r.inFrame[0] > 0.95)  // Jainder, who is talking, is in frame
+        #expect(r.inFrame[1] > 0.95)  // and so is the friend
+        #expect(r.state == .group)
+    }
+
+    @Test func withoutCuesItLocksOntoTheFriend() throws {
+        // The old behaviour (and the live bug): the speaker is cut out.
+        let r = try run([jainder, Person(pan: 210, talking: { _ in false })], cues: false)
+        #expect(r.inFrame[0] < 0.05)
+    }
+
+    @Test func followsTheSpeakerWhenTheyDontFit() throws {
+        // 65° apart (the frame is 72° wide): can't frame both. Pan range ends at 215°.
+        let talker = Person(pan: 120, talking: { _ in true })
+        let farFriend = Person(pan: 185, talking: { _ in false }, detected: { $0 % 15 >= 6 })
+        let r = try run([talker, farFriend], cues: true, seconds: 14)
+        #expect(r.inFrame[0] > 0.95)  // too far apart for both: the talker
+    }
+
+    @Test func turnsBackToSomeoneItSawWhenTheyTalkOffCamera() throws {
+        // 65° apart. The friend talks first (camera goes to them, Jainder
+        // drifts out of view); after 5 s Jainder talks from off camera.
+        let jainder = Person(pan: 205, talking: { $0 >= 5 })
+        let friend = Person(pan: 140, talking: { $0 < 5 }, detected: { $0 % 15 >= 6 })
+        let early = try run([jainder, friend], cues: true, seconds: 5, judge: 1, startPan: 172)
+        #expect(early.inFrame[1] > 0.95 && early.inFrame[0] < 0.05)  // on the friend
+        let later = try run([jainder, friend], cues: true, seconds: 13, startPan: 172)
+        #expect(later.inFrame[0] > 0.95)  // turned back to Jainder
     }
 }

@@ -253,8 +253,12 @@ final class FrameProcessor: @unchecked Sendable {
     var context: ContextClient?
     private var lastPresence = -1.0
 
-    /// Measure mouths (for crediting speech); only needed with --speech.
+    /// Measure mouths (for crediting speech and following the conversation);
+    /// only with --speech.
     var watchMouths = false
+    private var mouthActivity = MouthActivity()
+    /// Whether speech is being heard right now (from the transcriber).
+    var hearingSpeech: (@Sendable () -> Bool)?
     private let mouthDebug = ProcessInfo.processInfo.environment["RC_MOUTH_DEBUG"] == "1"
     private var mouthDebugLast = 0.0
 
@@ -271,14 +275,14 @@ final class FrameProcessor: @unchecked Sendable {
             followingTrack = track
             do {
                 try pipeline.setDirective(.track(track))
-                FileHandle.standardError.write(Data("edge-agent: following person \(target) (track \(track))\n".utf8))
+                fputs("edge-agent: following person \(target) (track \(track))\n", stderr)
             } catch {
-                FileHandle.standardError.write(Data("edge-agent: \(error)\n".utf8))
+                fputs("edge-agent: \(error)\n", stderr)
             }
         } else if track == nil, followingTrack == nil, !searchedForPerson {
             searchedForPerson = true
             try? pipeline.setDirective(.find)
-            FileHandle.standardError.write(Data("edge-agent: looking for person \(target)\n".utf8))
+            fputs("edge-agent: looking for person \(target)\n", stderr)
         }
     }
 
@@ -314,7 +318,7 @@ final class FrameProcessor: @unchecked Sendable {
                     }
                 case .failure(let error):
                     self.lock.withLock { self.scheduler.finished(trackID, identified: false) }
-                    FileHandle.standardError.write(Data("edge-agent: backend: \(error.localizedDescription)\n".utf8))
+                    fputs("edge-agent: backend: \(error.localizedDescription)\n", stderr)
                 }
             }
         }
@@ -325,7 +329,7 @@ final class FrameProcessor: @unchecked Sendable {
         let size = "\(CVPixelBufferGetWidth(pixels))x\(CVPixelBufferGetHeight(pixels))"
         if size != lastSize {
             lastSize = size
-            FileHandle.standardError.write(Data("edge-agent: frames are \(size)\n".utf8))
+            fputs("edge-agent: frames are \(size)\n", stderr)
         }
         lock.lock()
         let directive = pendingDirective
@@ -336,9 +340,9 @@ final class FrameProcessor: @unchecked Sendable {
         if let directive {
             do {
                 try pipeline.setDirective(directive)
-                FileHandle.standardError.write(Data("edge-agent: ok: \(directive)\n".utf8))
+                fputs("edge-agent: ok: \(directive)\n", stderr)
             } catch {
-                FileHandle.standardError.write(Data("edge-agent: \(error)\n".utf8))
+                fputs("edge-agent: \(error)\n", stderr)
             }
         }
         if FrameQuality.looksScrambled(pixels) {
@@ -352,9 +356,9 @@ final class FrameProcessor: @unchecked Sendable {
             snapshotPath = nil
             do {
                 try FrameSnapshot.writeJPEG(pixels, to: URL(fileURLWithPath: path))
-                FileHandle.standardError.write(Data("edge-agent: saved snapshot to \(path)\n".utf8))
+                fputs("edge-agent: saved snapshot to \(path)\n", stderr)
             } catch {
-                FileHandle.standardError.write(Data("edge-agent: snapshot failed: \(error)\n".utf8))
+                fputs("edge-agent: snapshot failed: \(error)\n", stderr)
             }
         }
 
@@ -362,20 +366,26 @@ final class FrameProcessor: @unchecked Sendable {
         // to the requested landscape format.
         if let recorder, CVPixelBufferGetWidth(pixels) >= CVPixelBufferGetHeight(pixels) {
             do { try recorder.append(pixels, at: t) } catch {
-                FileHandle.standardError.write(Data("edge-agent: recording error: \(error)\n".utf8))
+                fputs("edge-agent: recording error: \(error)\n", stderr)
             }
         }
         do {
             if reset { pipeline.resetMotion() }
             let people = try detector.detectPeople(in: pixels)
-            let result = try pipeline.process(people.faces, bodies: people.bodies, at: t)
+            // Who is talking (lips moving over the last second, from earlier
+            // frames; track IDs are stable), so auto mode follows the conversation.
+            mouthActivity.prune(at: t)
+            let cues = watchMouths
+                ? ConversationCues(talking: mouthActivity.movements(at: t), speechActive: hearingSpeech?() ?? false)
+                : nil
+            let result = try pipeline.process(people.faces, bodies: people.bodies, cues: cues, at: t)
             result.observations.forEach(out.emit)
             if let status = result.status { out.emit(status) }
             identify(result.observations, people.faces, pixels, t)
             // Who is identified on screen now (person ID, display name, box).
-            let known: [(id: String, name: String, box: NormRect)] = lock.withLock {
+            let known: [(id: String, name: String, box: NormRect, track: Int)] = lock.withLock {
                 result.observations.compactMap { o in
-                    identities[o.trackID].map { ($0.personID, $0.name ?? $0.code, o.box) }
+                    identities[o.trackID].map { ($0.personID, $0.name ?? $0.code, o.box, o.trackID) }
                 }
             }
             followPersonIfAsked(result.observations, t)
@@ -384,8 +394,17 @@ final class FrameProcessor: @unchecked Sendable {
                 context.send(.presence(known.map(\.id), at: t))
             }
             if watchMouths {
-                // How open their mouths are, for crediting speech to them.
-                let mouths = detector.mouthOpenness(of: known.map(\.box), in: pixels)
+                // How open every face's mouth is (up to 4): for following the
+                // conversation, and for crediting speech to identified people.
+                let faces = Array(result.observations.sorted { $0.box.area > $1.box.area }.prefix(4))
+                let openness = detector.mouthOpenness(of: faces.map(\.box), in: pixels)
+                var byTrack: [Int: Double] = [:]
+                for (face, open) in zip(faces, openness) {
+                    guard let open else { continue }
+                    byTrack[face.trackID] = open
+                    mouthActivity.record(trackID: face.trackID, openness: open, at: t)
+                }
+                let mouths = known.map { byTrack[$0.track] }
                 let seen = zip(known, mouths).map { SpeakerAttribution.Seen($0.0.id, mouth: $0.1) }
                 lock.withLock {
                     for k in known { names[k.id] = k.name }
@@ -394,7 +413,7 @@ final class FrameProcessor: @unchecked Sendable {
                 if mouthDebug, t - mouthDebugLast >= 0.2 {
                     mouthDebugLast = t
                     let text = zip(known, seen).map { "\($0.0.name)=\($0.1.mouth.map { String(format: "%.3f", $0) } ?? "-")" }
-                    FileHandle.standardError.write(Data("edge-agent: mouth \(String(format: "%.1f", t)) \(text.joined(separator: " "))\n".utf8))
+                    fputs("edge-agent: mouth \(String(format: "%.1f", t)) \(text.joined(separator: " "))\n", stderr)
                 }
             }
             if let seat = result.learnedSeat { out.emit(SeatLine(t: t, pan: seat.pan, tilt: seat.tilt, visits: seat.visits)) }
@@ -407,13 +426,13 @@ final class FrameProcessor: @unchecked Sendable {
             if let move = result.gimbalMove { lastPosition = move }
             lock.unlock()
         } catch {
-            FileHandle.standardError.write(Data("frame error: \(error)\n".utf8))
+            fputs("frame error: \(error)\n", stderr)
         }
     }
 }
 
 func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data("edge-agent: \(message)\n".utf8))
+    fputs("edge-agent: \(message)\n", stderr)
     exit(1)
 }
 
@@ -422,7 +441,7 @@ do {
     options = try Options.parse(Array(CommandLine.arguments.dropFirst()))
 } catch let error as UsageError {
     if let message = error.message {
-        FileHandle.standardError.write(Data("\(message)\n\n\(Options.usage)\n".utf8))
+        fputs("\(message)\n\n\(Options.usage)\n", stderr)
         exit(2)
     }
     print(Options.usage)
@@ -485,7 +504,7 @@ if let dir = options.record {
     }
 }
 
-@Sendable func log(_ message: String) { FileHandle.standardError.write(Data("edge-agent: \(message)\n".utf8)) }
+@Sendable func log(_ message: String) { fputs("edge-agent: \(message)\n", stderr) }
 
 /// Owns the capture session and recovers the camera when its video stalls:
 /// a software unplug/replug (USB re-enumeration), then reopening the video
@@ -594,6 +613,8 @@ if options.speech {
     }
     transcriber!.log = { log($0) }
     processor.watchMouths = true
+    let liveSpeech = transcriber!
+    processor.hearingSpeech = { liveSpeech.isHearingSpeech() }
     log("transcribing from \(transcriber!.microphoneName) (on-device)")
 }
 
@@ -680,7 +701,9 @@ let liveTranscriber = transcriber
     await processor.context?.end()
 }
 
-// Ctrl-C / kill: shut down cleanly instead of dying mid-piece.
+// Ctrl-C / kill: shut down cleanly instead of dying mid-piece. A closed
+// stdout (e.g. the reader of a pipe stopped first) must not kill it either.
+signal(SIGPIPE, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 let stopSignals = [SIGINT, SIGTERM].map { DispatchSource.makeSignalSource(signal: $0, queue: .global()) }

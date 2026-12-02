@@ -305,6 +305,14 @@ public final class LiveTranscriber: NSObject, AVCaptureAudioDataOutputSampleBuff
     /// Logs recognition errors (always) and, with RC_SPEECH_DEBUG=1, the
     /// audio level once a second and each sentence as it is finished.
     public var log: @Sendable (String) -> Void = { _ in }
+    private var heardText = ""
+    private var lastHeard: TimeInterval?
+
+    /// True while new words are being recognized (within the last `within`
+    /// seconds): someone is talking right now.
+    public func isHearingSpeech(within: TimeInterval = 1.5) -> Bool {
+        lock.withLock { lastHeard.map { ProcessInfo.processInfo.systemUptime - $0 <= within } ?? false }
+    }
     private let debug = ProcessInfo.processInfo.environment["RC_SPEECH_DEBUG"] == "1"
     private var debugBuffers = 0
     private var debugPeak: Float = 0
@@ -457,7 +465,12 @@ public final class LiveTranscriber: NSObject, AVCaptureAudioDataOutputSampleBuff
             if let result, !result.isFinal {
                 let now = ProcessInfo.processInfo.systemUptime
                 self.lock.withLock {
-                    if self.request === request { self.pauses.heard(result.bestTranscription.formattedString, at: now) }
+                    if self.request === request {
+                        let before = self.heardText
+                        self.heardText = result.bestTranscription.formattedString
+                        if self.heardText != before { self.lastHeard = now }
+                        self.pauses.heard(result.bestTranscription.formattedString, at: now)
+                    }
                 }
             }
             if let result, result.isFinal {

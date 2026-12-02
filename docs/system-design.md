@@ -66,6 +66,15 @@ separate service so it can move to a server later.
 - **Perception:** Vision face detection + tracking, face embeddings, streaming
   speech-to-text, voice activity / speaker, sound events (scream, laughter,
   crying), loudness. Emits timestamped observations.
+- **Speech (built):** Apple Speech, on-device only, from the Pocket 3's
+  microphone. A sentence ends when the recognised words stop changing for
+  ~1 s. (Splitting on loudness doesn't work here: the Pocket 3's background
+  hum is almost as loud as quiet speech, and gimbal motors add more.) Only one
+  recognition can run at a time, so audio that arrives while the last
+  sentence is finishing is held and replayed into the next one. Audio and
+  video share one session clock. A sentence is credited to whoever was alone
+  on screen for at least 60% of it; with several people visible it stays
+  unattributed until voice-based speaker ID exists.
 - **Gimbal loop:** one `GimbalDriver` interface, implemented by `UVCGimbal`
   (real Pocket 3) and `SimulatedGimbal` (development), and possibly later an
   ActiveTrack-assisted mode. Two speeds:

@@ -45,7 +45,7 @@ Record the output of each step in the PR for "hardware verification".
     our own tracking (the default either way).
 - **Field of view:** with the camera level, put a face at the frame edge and
   note the pan angle that centres it; this calibrates `horizontalFOV` /
-  `verticalFOV` in `FollowConfig` (currently placeholders, 80° / 50°).
+  `verticalFOV` in `FollowConfig` (calibrated since: 72° × 45°; see Results).
 
 ## Results
 

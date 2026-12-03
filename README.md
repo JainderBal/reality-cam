@@ -59,6 +59,13 @@ filters by person, label, storyline, score and date. Corrections:
 Camera from the backend: `POST /recordings/{id}/commands` (the edge agent
 polls them; `GET /recordings/live` lists running cameras).
 
+### Review app
+
+**http://127.0.0.1:8000/app**: watch the live conversation being labelled,
+search moments and play their clips, read storylines, fix labels, and name
+or merge people. To test the context engine with two people, follow
+[docs/context-engine-test.md](docs/context-engine-test.md).
+
 ### MCP server (for Claude and other agents)
 
 ```bash
@@ -112,7 +119,7 @@ full hardware checklist.
 - [x] Room-aware framing: door watch, follow, seated, groups, learned seats,
       saved positions (`save` / `goto` / `room` / `find`)
 - [x] Person IDs: unknown faces become unnamed people automatically; name or
-      merge them any time at `http://127.0.0.1:8000/review`
+      merge them any time at `http://127.0.0.1:8000/app#people`
       (`edge-agent --backend http://127.0.0.1:8000`)
 - [ ] Field-of-view calibration
 - [x] Recorder: 10-second MP4 pieces, rolling buffer, index (`--record DIR`)
@@ -127,4 +134,5 @@ full hardware checklist.
 - [ ] Retention manager
 - [x] Search (full text + filters) and corrections for moments, storylines
 - [x] MCP server: search, read, fix, and steer the live camera
-- [ ] Review app, editor export
+- [x] Review app (`/app`): live view, moments + clips, storylines, people
+- [ ] Editor export, retention manager, sound events, voice speaker ID

@@ -122,7 +122,9 @@ def test_face_paths_cannot_escape_media_dir(client, session):
     assert first["status"] == "new"
 
 
-def test_review_page_is_served(client):
-    res = client.get("/review")
+def test_review_app_is_served_and_old_links_still_work(client):
+    res = client.get("/app")
     assert res.status_code == 200
-    assert "People the camera has seen" in res.text
+    assert "<title>reality-cam</title>" in res.text
+    assert client.get("/review", follow_redirects=False).headers["location"] == "/app#people"
+    assert client.get("/", follow_redirects=False).headers["location"] == "/app"

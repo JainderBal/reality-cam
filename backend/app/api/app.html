@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>reality-cam</title>
+<style>
+:root { color-scheme: light dark; --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --card:#fff; --line:#e7e5e4;
+  --accent:#2563eb; --accent-fg:#fff; --soft:#eff6ff; --good:#15803d; --warn:#b45309; }
+@media (prefers-color-scheme: dark) { :root { --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --card:#292524; --line:#44403c;
+  --accent:#60a5fa; --accent-fg:#0c0a09; --soft:#1e293b; --good:#4ade80; --warn:#fbbf24; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 -apple-system, system-ui, sans-serif; }
+header { position:sticky; top:0; z-index:2; background:var(--bg); border-bottom:1px solid var(--line); padding:10px 16px;
+  display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+header strong { font-size:16px; }
+nav { display:flex; gap:4px; flex-wrap:wrap; }
+nav a { color:var(--muted); text-decoration:none; padding:4px 10px; border-radius:999px; }
+nav a.on { background:var(--soft); color:var(--fg); font-weight:600; }
+main { padding:16px; max-width:1100px; margin:0 auto; }
+h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:16px; margin:20px 0 8px; }
+.hint, .muted { color:var(--muted); } .hint { margin:0 0 14px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:12px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
+a.card { color:inherit; text-decoration:none; display:block; } a.card:hover { border-color:var(--accent); }
+.title { font-weight:600; } .small { font-size:13px; }
+.chips { display:flex; gap:4px; flex-wrap:wrap; margin:6px 0; }
+.chip { font-size:12px; padding:1px 8px; border-radius:999px; background:var(--soft); }
+.score { font-variant-numeric:tabular-nums; font-weight:600; }
+.score.high { color:var(--good); } .score.mid { color:var(--warn); }
+.badge { font-size:12px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+.badge.live { border-color:var(--good); color:var(--good); }
+input, select, textarea, button { font:inherit; padding:6px 8px; border-radius:8px; border:1px solid var(--line);
+  background:var(--bg); color:var(--fg); min-width:0; }
+button { background:var(--accent); color:var(--accent-fg); border:none; cursor:pointer; }
+button.quiet { background:transparent; color:var(--fg); border:1px solid var(--line); }
+.row { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; } .row > input, .row > select { flex:1; }
+.toolbar { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; } .toolbar input[type=search] { flex:2; min-width:180px; }
+video { width:100%; border-radius:10px; background:#000; max-height:60vh; }
+.transcript { margin:0; padding:0; list-style:none; } .transcript li { padding:4px 0; border-bottom:1px solid var(--line); }
+.transcript .t { color:var(--muted); font-variant-numeric:tabular-nums; font-size:13px; margin-right:6px; }
+.transcript .who { font-weight:600; margin-right:4px; }
+.two { display:grid; grid-template-columns:minmax(0,3fr) minmax(0,2fr); gap:16px; }
+@media (max-width:800px) { .two { grid-template-columns:1fr; } }
+.timeline { border-left:2px solid var(--line); margin-left:6px; padding-left:14px; }
+.timeline .card { margin-bottom:10px; }
+.faces { display:flex; gap:4px; flex-wrap:wrap; margin:8px 0; min-height:56px; }
+.faces img { width:56px; height:56px; object-fit:cover; border-radius:8px; }
+.msg { color:var(--muted); font-size:13px; min-height:1.2em; }
+mark { background:var(--soft); color:inherit; border-radius:3px; padding:0 2px; }
+</style></head><body>
+<header><strong>reality-cam</strong>
+  <nav id="nav"><a href="#live">Live</a><a href="#moments">Moments</a><a href="#storylines">Storylines</a><a href="#people">People</a></nav>
+</header>
+<main id="main">Loading…</main>
+<script>
+// --- helpers -------------------------------------------------------------------
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path, options = {}) {
+  const r = await fetch(path, {headers: {'content-type': 'application/json'}, ...options});
+  if (!r.ok) {
+    let detail = r.statusText;
+    try { detail = (await r.json()).detail; } catch {}
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  return r.status === 204 ? null : r.json();
+}
+const send = (path, method, body) => api(path, {method, body: JSON.stringify(body)});
+const clock = s => { s = Math.max(0, Math.round(s)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}`; };
+const scoreHtml = v => `<span class="score ${v >= 0.6 ? 'high' : v >= 0.3 ? 'mid' : ''}">${v.toFixed(2)}</span>`;
+const who = p => esc(p.name || p.code);
+// ts_headline marks matches with [ ]
+const snippet = s => esc(s).replace(/\[([^\]]+)\]/g, '<mark>$1</mark>');
+let recordings = {};
+async function loadRecordings() {
+  for (const r of await api('/recordings')) recordings[r.id] = r;
+}
+function when(m) {
+  const r = recordings[m.recording_id];
+  if (!r) return clock(m.start_t);
+  const d = new Date(new Date(r.started_at).getTime() + m.start_t * 1000);
+  return d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+}
+function momentCard(m, match) {
+  return `<a class="card" href="#moment/${m.id}">
+    <div class="row" style="justify-content:space-between;margin:0"><span class="title">${esc(m.title || 'Untitled moment')}</span>${scoreHtml(m.score)}</div>
+    <div class="small muted">${when(m)} · ${clock(m.end_t - m.start_t)} · ${m.people.map(who).join(', ') || 'nobody identified'}
+      ${m.status === 'open' ? ' · <span class="badge live">live</span>' : ''}</div>
+    ${match ? `<div class="small">${snippet(match)}</div>` : `<div class="small">${esc(m.summary)}</div>`}
+    <div class="chips">${m.labels.map(l => `<span class="chip">${esc(l)}</span>`).join('')}
+      ${m.storylines.map(s => `<span class="badge">${esc(s.title)}</span>`).join('')}</div></a>`;
+}
+let timer = null;
+function every(ms, fn) { clearInterval(timer); timer = setInterval(fn, ms); }
+
+// --- pages ---------------------------------------------------------------------
+const pages = {
+  async live(main) {
+    main.innerHTML = `<h1>Live</h1><p class="hint">What the camera is hearing now. Moments and their labels update every few seconds.</p><div id="live">Checking…</div>`;
+    const render = async () => {
+      const box = $('#live');
+      if (!box) return;
+      const live = await api('/recordings/live');
+      if (!live.length) {
+        box.innerHTML = `<div class="card">No camera is running. Start the edge agent with <code>--speech --record DIR --backend http://127.0.0.1:8000</code>.</div>`;
+        return;
+      }
+      const rec = live[0];
+      recordings[rec.id] = {...recordings[rec.id], ...rec};
+      const moments = await api(`/recordings/${rec.id}/moments`);
+      const open = moments.find(m => m.status === 'open');
+      const detail = open ? await api(`/moments/${open.id}`) : null;
+      box.innerHTML = `
+        <div class="row" style="margin-bottom:12px"><span class="badge live">● recording</span>
+          <span class="muted small">${esc(rec.title || '')} · ${esc(rec.device || '')}</span>
+          <span style="flex:1"></span>
+          ${['auto', 'wide', 'hold', 'find'].map(c => `<button class="quiet" data-cam="${c}">${c}</button>`).join('')}</div>
+        <div class="msg" id="cam-msg"></div>
+        <div class="two"><div>
+          <h2>Now ${detail ? `<span class="badge live">live</span>` : ''}</h2>
+          ${detail ? `<div class="card"><div class="title">${esc(detail.title || '…')}</div>
+            <div class="small">${esc(detail.summary)}</div>
+            <div class="chips">${detail.labels.map(l => `<span class="chip">${esc(l)}</span>`).join('')} ${scoreHtml(detail.score)}</div>
+            <ul class="transcript">${detail.transcript.slice(-12).map(l =>
+              `<li><span class="t">${clock(l.t)}</span><span class="who">${esc(l.speaker || '?')}:</span>${esc(l.text)}</li>`).join('')}</ul>
+            <div class="small muted">labelled by ${esc(detail.labelled_by || '…')}</div></div>`
+            : `<div class="card muted">Quiet. A moment starts when someone talks.</div>`}
+        </div><div>
+          <h2>Earlier in this session</h2>
+          ${moments.filter(m => m.status === 'closed').reverse().map(m => momentCard(m)).join('') || '<p class="muted">None yet.</p>'}
+        </div></div>`;
+      box.querySelectorAll('[data-cam]').forEach(b => b.onclick = async () => {
+        try { await send(`/recordings/${rec.id}/commands`, 'POST', {command: b.dataset.cam}); $('#cam-msg').textContent = `Camera: ${b.dataset.cam}`; }
+        catch (e) { $('#cam-msg').textContent = e.message; }
+      });
+    };
+    await render();
+    every(3000, render);
+  },
+
+  async moments(main, query = {}) {
+    const people = await api('/people?limit=500');
+    main.innerHTML = `<h1>Moments</h1><p class="hint">Search words ("exact phrase", -exclude), or filter.</p>
+      <form class="toolbar" id="f">
+        <input type="search" name="q" placeholder="Search what was said…" value="${esc(query.q || '')}">
+        <select name="person_id"><option value="">Anyone</option>${people.map(p => `<option value="${p.id}">${esc(p.display_name || p.code)}</option>`).join('')}</select>
+        <input name="label" placeholder="Label" value="${esc(query.label || '')}" style="max-width:120px">
+        <select name="min_score"><option value="0">Any score</option><option value="0.3">0.3+</option><option value="0.6">0.6+ (keepers)</option></select>
+        <button>Search</button></form>
+      <div class="grid" id="results">Searching…</div>`;
+    const form = $('#f');
+    if (query.person_id) form.person_id.value = query.person_id;
+    if (query.min_score) form.min_score.value = query.min_score;
+    const run = async () => {
+      const params = new URLSearchParams();
+      for (const [k, v] of new FormData(form)) if (v && v !== '0') params.set(k, v);
+      params.set('limit', '60');
+      const hits = await api(`/search/moments?${params}`);
+      $('#results').innerHTML = hits.map(h => momentCard(h.moment, h.snippet)).join('') || '<p class="muted">Nothing found.</p>';
+    };
+    form.onsubmit = e => { e.preventDefault(); run(); };
+    await run();
+  },
+
+  async moment(main, id) {
+    const [m, storylines] = await Promise.all([api(`/moments/${id}`), api('/storylines')]);
+    main.innerHTML = `<p><a href="#moments">← Moments</a></p>
+      <div class="two"><div>
+        <h1>${esc(m.title || 'Untitled moment')}</h1>
+        <div class="small muted">${when(m)} · ${clock(m.end_t - m.start_t)} long · ${m.people.map(p => `${who(p)} (spoke ${Math.round(p.spoke_seconds)}s)`).join(', ') || 'nobody identified'}
+          ${m.status === 'open' ? ' · <span class="badge live">live</span>' : ''} · labelled by ${esc(m.labelled_by || '—')}${m.edited ? ' · edited' : ''}</div>
+        <p>${esc(m.summary)}</p>
+        <div id="clip"><button id="play">▶ Load clip</button> <span class="msg" id="clip-msg"></span></div>
+        <h2>Transcript</h2>
+        <ul class="transcript">${m.transcript.map(l => `<li><span class="t">${clock(l.t)}</span><span class="who">${esc(l.speaker || '?')}:</span>${esc(l.text)}</li>`).join('') || '<li class="muted">No speech.</li>'}</ul>
+      </div><div>
+        <h2>Storyline</h2>
+        ${m.storylines.map(s => `<a class="card" href="#storyline/${s.id}">${esc(s.title)} →</a>`).join('') || '<p class="muted">None</p>'}
+        <h2>Fix this moment</h2>
+        <form class="card" id="edit">
+          <label class="small muted">Title</label><input name="title" value="${esc(m.title)}" style="width:100%">
+          <label class="small muted">Summary</label><textarea name="summary" rows="4" style="width:100%">${esc(m.summary)}</textarea>
+          <label class="small muted">Labels (comma separated)</label><input name="labels" value="${esc(m.labels.join(', '))}" style="width:100%">
+          <label class="small muted">Score (0–1)</label><input name="score" type="number" min="0" max="1" step="0.05" value="${m.score}" style="width:100%">
+          <label class="small muted">Storyline</label>
+          <select name="storyline_id" style="width:100%"><option value="">Keep as is</option>
+            ${storylines.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join('')}<option value="new">New storyline…</option></select>
+          <input name="new_title" placeholder="New storyline title" style="width:100%;display:none;margin-top:6px">
+          <div class="row"><button>Save</button><span class="msg" id="edit-msg"></span></div>
+          <div class="small muted">Edited moments aren't re-labelled by the engine.</div>
+        </form></div></div>`;
+    $('#play').onclick = () => {
+      $('#clip-msg').textContent = 'Cutting the clip (can take a few seconds)…';
+      const v = document.createElement('video');
+      v.controls = true; v.autoplay = true; v.src = m.clip_url;
+      v.onloadeddata = () => $('#clip-msg') && ($('#clip-msg').textContent = '');
+      v.onerror = async () => {
+        let why = 'No clip for this moment.';
+        try { await api(m.clip_url); } catch (e) { why = e.message; }
+        $('#clip').innerHTML = `<div class="card muted">${esc(why)}</div>`;
+      };
+      $('#clip').prepend(v); $('#play').remove();
+    };
+    const form = $('#edit');
+    form.storyline_id.onchange = () => form.new_title.style.display = form.storyline_id.value === 'new' ? '' : 'none';
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const body = {title: form.title.value.trim(), summary: form.summary.value.trim(),
+        labels: form.labels.value.split(',').map(s => s.trim()).filter(Boolean), score: Number(form.score.value)};
+      if (form.storyline_id.value === 'new') { if (form.new_title.value.trim()) body.new_storyline_title = form.new_title.value.trim(); }
+      else if (form.storyline_id.value) body.storyline_id = form.storyline_id.value;
+      try { await send(`/moments/${m.id}`, 'PATCH', body); $('#edit-msg').textContent = 'Saved'; setTimeout(() => route(), 600); }
+      catch (err) { $('#edit-msg').textContent = err.message; }
+    };
+  },
+
+  async storylines(main) {
+    const all = await api('/storylines');
+    const card = s => `<a class="card" href="#storyline/${s.id}">
+      <div class="row" style="justify-content:space-between;margin:0"><span class="title">${esc(s.title)}</span><span class="badge">${s.status}</span></div>
+      <div class="small muted">${s.moment_count} moment${s.moment_count === 1 ? '' : 's'} · ${s.people.map(who).join(', ') || '—'}</div>
+      <div class="small">${esc(s.summary)}</div></a>`;
+    main.innerHTML = `<h1>Storylines</h1><p class="hint">Threads the engine follows across moments, sessions and days.</p>
+      <h2>Open</h2><div class="grid">${all.filter(s => s.status === 'open').map(card).join('') || '<p class="muted">None</p>'}</div>
+      <h2>Resolved</h2><div class="grid">${all.filter(s => s.status === 'resolved').map(card).join('') || '<p class="muted">None</p>'}</div>`;
+  },
+
+  async storyline(main, id) {
+    const [s, all] = await Promise.all([api(`/storylines/${id}`), api('/storylines')]);
+    const others = all.filter(o => o.id !== s.id);
+    main.innerHTML = `<p><a href="#storylines">← Storylines</a></p>
+      <div class="two"><div>
+        <h1>${esc(s.title)}</h1>
+        <div class="small muted">${s.status} · ${s.moment_count} moments · ${s.people.map(p => `${who(p)} (${Math.round(p.spoke_seconds)}s)`).join(', ')}</div>
+        <p>${esc(s.summary)}</p>
+        <h2>Moments, oldest first</h2>
+        <div class="timeline">${s.moments.map(m => momentCard(m)).join('') || '<p class="muted">None</p>'}</div>
+      </div><div>
+        <h2>Fix this storyline</h2>
+        <form class="card" id="edit">
+          <label class="small muted">Title</label><input name="title" value="${esc(s.title)}" style="width:100%">
+          <label class="small muted">Summary</label><textarea name="summary" rows="5" style="width:100%">${esc(s.summary)}</textarea>
+          <label class="small muted">Status</label><select name="status" style="width:100%">
+            <option value="open"${s.status === 'open' ? ' selected' : ''}>open</option><option value="resolved"${s.status === 'resolved' ? ' selected' : ''}>resolved</option></select>
+          <div class="row"><button>Save</button><span class="msg" id="edit-msg"></span></div></form>
+        ${others.length ? `<form class="card" id="merge" style="margin-top:12px"><div class="small muted">Same thread as another storyline? Move all its moments there.</div>
+          <div class="row"><select name="into">${others.map(o => `<option value="${o.id}">${esc(o.title)}</option>`).join('')}</select><button>Merge</button></div>
+          <span class="msg" id="merge-msg"></span></form>` : ''}
+      </div></div>`;
+    const form = $('#edit');
+    form.onsubmit = async e => {
+      e.preventDefault();
+      try { await send(`/storylines/${s.id}`, 'PATCH', {title: form.title.value.trim(), summary: form.summary.value.trim(), status: form.status.value});
+        $('#edit-msg').textContent = 'Saved'; setTimeout(() => route(), 600); }
+      catch (err) { $('#edit-msg').textContent = err.message; }
+    };
+    const merge = $('#merge');
+    if (merge) merge.onsubmit = async e => {
+      e.preventDefault();
+      try { await send(`/storylines/${s.id}/merge`, 'POST', {into_id: merge.into.value}); location.hash = `#storyline/${merge.into.value}`; }
+      catch (err) { $('#merge-msg').textContent = err.message; }
+    };
+  },
+
+  async people(main) {
+    main.innerHTML = `<h1>People</h1><p class="hint">Name people whenever you like. If two cards are the same person, merge one into the other.</p><div class="grid" id="grid">Loading…</div>`;
+    const people = await api('/people?limit=500');
+    const grid = $('#grid');
+    grid.innerHTML = people.length ? '' : '<p class="muted">Nobody seen yet.</p>';
+    for (const p of people) {
+      const faces = await api(`/people/${p.id}/faces?limit=6`).catch(() => []);
+      const moments = await api(`/people/${p.id}/moments`).catch(() => []);
+      const card = document.createElement('div');
+      card.className = 'card';
+      const others = people.filter(o => o.id !== p.id).map(o => `<option value="${o.id}">${esc(o.display_name || 'Unnamed')} (${o.code})</option>`).join('');
+      card.innerHTML = `<div><strong>${p.display_name ? esc(p.display_name) : '<span class="muted"><i>Unnamed</i></span>'}</strong> <span class="small muted">${p.code}</span></div>
+        <div class="faces">${faces.map(f => `<img src="${esc(f.url)}" alt="">`).join('')}</div>
+        <div class="small"><a href="#moments" data-person="${p.id}">${moments.length} moment${moments.length === 1 ? '' : 's'} →</a></div>
+        <div class="row"><input placeholder="Name" value="${esc(p.display_name || '')}"><button data-act="name">Save</button></div>
+        ${others ? `<div class="row"><select><option value="">Same person as…</option>${others}</select><button data-act="merge">Merge</button></div>` : ''}
+        <div class="msg"></div>`;
+      const msg = $('.msg', card);
+      $('[data-person]', card).onclick = e => { e.preventDefault(); show('moments', {person_id: p.id}); };
+      $('[data-act=name]', card).onclick = async () => {
+        const name = $('input', card).value.trim();
+        if (!name) { msg.textContent = 'Enter a name first'; return; }
+        try { await send(`/people/${p.id}`, 'PATCH', {display_name: name}); msg.textContent = 'Saved'; pages.people(main); }
+        catch (e) { msg.textContent = e.message; }
+      };
+      const merge = $('[data-act=merge]', card);
+      if (merge) merge.onclick = async () => {
+        const into = $('select', card).value;
+        if (!into) { msg.textContent = 'Pick who this is first'; return; }
+        try { await send(`/people/${p.id}/merge`, 'POST', {into_id: into}); pages.people(main); }
+        catch (e) { msg.textContent = e.message; }
+      };
+      grid.appendChild(card);
+    }
+  },
+};
+
+// --- routing -------------------------------------------------------------------
+async function show(page, arg) {
+  clearInterval(timer);
+  const main = $('#main');
+  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === `#${page}` ||
+    (page === 'moment' && a.getAttribute('href') === '#moments') || (page === 'storyline' && a.getAttribute('href') === '#storylines')));
+  try { await pages[page](main, arg); }
+  catch (e) { main.innerHTML = `<div class="card">Something went wrong: ${esc(e.message)}. Is the backend running?</div>`; }
+}
+function route() {
+  const [page, id] = (location.hash.slice(1) || 'live').split('/');
+  if (page === 'moment' && id) return show('moment', id);
+  if (page === 'storyline' && id) return show('storyline', id);
+  return show(pages[page] ? page : 'live');
+}
+window.onhashchange = route;
+loadRecordings().catch(() => {}).finally(route);
+</script></body></html>

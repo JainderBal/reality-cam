@@ -321,11 +321,6 @@ public final class LiveTranscriber: NSObject, AVCaptureAudioDataOutputSampleBuff
     /// sessions don't build up one huge request.
     public var maxRequestSeconds: TimeInterval = 50
 
-    public static func microphones() -> [(name: String, id: String)] {
-        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified)
-            .devices.map { ($0.localizedName, $0.uniqueID) }
-    }
-
     public static func requestAccess() async -> Bool {
         let speech = await withCheckedContinuation { c in
             SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }

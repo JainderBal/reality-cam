@@ -62,7 +62,8 @@ separate service so it can move to a server later.
 
 - **Capture:** AVFoundation from the Pocket 3 (or any camera while developing).
 - **Recorder:** hardware HEVC, 10-second segments, 1080p proxy in parallel,
-  rolling buffer of the last ~5 minutes at full quality.
+  rolling buffer of the last ~5 minutes at full quality. (As built: H.264
+  10-second pieces with microphone audio and a rolling buffer; no proxy yet.)
 - **Perception:** Vision face detection + tracking, face embeddings, streaming
   speech-to-text, voice activity / speaker, sound events (scream, laughter,
   crying), loudness. Emits timestamped observations.
@@ -213,23 +214,26 @@ follows whichever face track is identified as them. A corrected moment is
 not re-labelled. Not yet: `split_person`, retention tools, meaning-based
 (embedding) search, and confirmation that a camera command took effect.
 
-## Build order (one PR each)
+## What's built (one PR each)
 
-1. Repo setup + design
-2. Backend foundation: data model, person registry, identify
-3. Edge foundation: capture, face detection, gimbal interface, simulated gimbal
-4. `pocket-probe` UVC tool
-5. Hardware verification fixes (real Pocket 3)
-6. Recorder: segments, proxy, rolling buffer
-7. Edge → backend observations + face embeddings → person IDs
-8. Speech: transcript, speaker, sound events
-9. Context engine: windows, story state
-10. Moments, storylines, re-scoring pass
-11. Retention manager + media store
-12. Search API + MCP server
-13. Review app
-14. Gimbal follow + directives
-15. Editor export
+1. Backend foundation: global person registry
+2. Edge foundation: capture, face tracking, gimbal follow
+3. `pocket-probe`: drive the Pocket 3 gimbal over USB
+4. Pocket 3 hardware verification and fixes
+5. Agent-driven smooth following on the Pocket 3
+6. Room tracking and automatic camera recovery
+7. Room-aware framing: door watch, seats, groups, find
+8. Recorder: 10-second pieces with a rolling buffer
+9. Room mode: one full sweep, then the door
+10. Person IDs: recognise people automatically, name them later
+11. Speech: live on-device transcript with who's talking
+12. Context engine: moments, storylines, clips, Claude labels
+13. Search, corrections, camera commands and MCP server
+14. Camera follows the conversation
+15. Review app
+
+Not built yet: retention manager and media store, low-res proxies, voice
+speaker ID, sound events, editor export.
 
 ## Open questions
 

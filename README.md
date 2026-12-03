@@ -6,8 +6,10 @@ A DJI Osmo Pocket 3, wired to a Mac over USB (webcam mode), feeds a local
 **edge agent** that records, detects people, and steers the gimbal. A
 **backend** keeps a story-level understanding of everything filmed: who is who
 (a single, permanent person database), which moments matter, and which
-storylines they belong to across clips, sessions, days and shows. Footage that
-doesn't matter is downgraded and expires instead of eating terabytes.
+storylines they belong to across clips, sessions, days and shows.
+
+This is a working prototype: one camera, tested in a room. Dropping footage
+that doesn't matter (so it doesn't eat terabytes) is designed but not built.
 
 See [docs/system-design.md](docs/system-design.md) for the full design.
 
